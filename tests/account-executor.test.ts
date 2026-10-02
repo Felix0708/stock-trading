@@ -174,6 +174,8 @@ assert.deepEqual(skippedNoPosition({ payload: { action: "BUY" }, risk: { verdict
 assert.deepEqual(skippedNoPosition({ payload: { action: "SELL" }, risk: { verdict: "PAPER_EXIT" } }, { hasExistingPosition: false }), { status: "SKIPPED_NO_POSITION", reason: "해당 계좌 미보유" });
 assert.equal(skippedNoPosition({ payload: { action: "SELL" }, risk: { verdict: "PAPER_EXIT" } }, { hasExistingPosition: true }), null);
 assert.equal(skippedNoPosition({ payload: { action: "BUY" }, risk: { verdict: "PAPER_ENTRY" } }, { hasExistingPosition: false }), null);
+assert.equal(skippedNoPosition({ payload: { action: "BUY" }, risk: { verdict: "PAPER_ADD" } },
+  { blocked: true, quantity: 0, reason: "비용 반영 목표/저항 손익비 2 미만" }), null, "a strategy rejection without holdings fields is not proof of no position");
 assert.deepEqual(skippedExistingEntry({ risk: { verdict: "PAPER_ENTRY" } }, { hasExistingPosition: true }), { status: "SKIPPED_EXISTING_POSITION", reason: "해당 계좌 보유 확인 — 추가 주문 없음" });
 assert.equal(skippedExistingEntry({ risk: { verdict: "PAPER_ADD" } }, { hasExistingPosition: true }), null);
 assert.equal(pendingSymbolOrder([
@@ -199,7 +201,7 @@ assert.equal(momentumExitRecommendation({
 }, { price: 100, momentum_tp: null, daily_trend: "BEAR" }).quantity, 5);
 assert.equal(momentumExitRecommendation({ hasExistingPosition: false, currentPositionQuantity: 0 }, {}), null);
 
-const tp1 = { payload: { exchange: "NYSE", ticker: "SE" }, outcome: { signal: { signalCode: "EXIT_PARTIAL_1" } } };
+const tp1 = { payload: { exchange: "NYSE", ticker: "SE" }, outcome: { signal: { signalCode: "TAKE_PROFIT", tpLevel: 1 } } };
 assert.equal(store.partialExitBlocked("KIS", tp1), false);
 store.reservePartialExit("KIS", { market: "NYSE", symbol: "SE", partialExitStage: "TP1", orderNo: "3001" });
 assert.equal(store.partialExitBlocked("KIS", tp1), true);
@@ -427,6 +429,29 @@ assert.equal(enforceOpenRiskLimit(exitRiskPreview).blocked, true); // 손절위�
   assert.equal((isolated[0] as any).orderCheck.reasonCode, "QUERY_FAILED");
   assert.equal(isolated[0].status, "ACCEPTED");
   assert.equal(isolated[1].status, "FILLED");
+  const datedPending = { ...savedOrder, orderNo: "dated", status: "ACCEPTED", orderCheck: null, historyCheckedAt: "", filledQuantity: 0, remainingQuantity: 30 };
+  let datedSaved: any;
+  await reconcilePendingBrokerOrders({ id: "KIWOOM", environment: "mock",
+    tracker: { pending: () => [datedPending], record: o => datedSaved = o },
+    overseasClient: {
+      getUsHistoricalExecutions: async () => [{ ...historyRow, orderNo: "dated", filledQuantity: 0, remainingQuantity: 30, fillPrice: 0 }],
+      getUsOpenOrders: async scope => {
+        assert.equal(scope.date, "20260901", "past orders must not query only today's open orders");
+        assert.equal(scope.symbol, "ZETA");
+        return [{ orderNo: "dated", symbol: "ZETA", side: "SELL", remainingQuantity: 30 }];
+      },
+    },
+  });
+  assert.equal(datedSaved.status, "ACCEPTED");
+  assert.equal(datedSaved.reconciliationRequired, true);
+  assert.equal(datedSaved.openOrderEvidence.scope, "ORDER_DATE");
+  assert.equal(datedSaved.openOrderEvidence.queryDate, "20260901");
+  assert.equal(datedSaved.orderCheck.reasonCode, "DATED_OPEN_ORDER_REQUIRES_REVIEW");
+  const { lifecycleBrokerState } = require("../src/executor/signal-lifecycle");
+  const datedState = lifecycleBrokerState({ record: { requestId: datedSaved.requestId }, progress: { KIWOOM: {} } },
+    { id: "KIWOOM", tracker: { list: () => [datedSaved] } }, {});
+  assert.match(datedState.reason, /주문일 미체결 원장/);
+  assert.doesNotMatch(datedState.reason, /현재 미체결에는 없/);
   const deadlineRecord = { ...heldSell, executionDeadline: Date.now() + 60000, requestId: "verification-deadline" };
   const verification = store.putDeferred("KIS", deadlineRecord, 5 * 86400000, { kind: "VERIFY" });
   assert.equal(verification.expiresAt, deadlineRecord.executionDeadline);

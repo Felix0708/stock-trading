@@ -6,7 +6,7 @@ const path = require("node:path");
 
 const MOCK_BASE_URL = "https://openapivts.koreainvestment.com:29443";
 const LIVE_BASE_URL = "https://openapi.koreainvestment.com:9443";
-const US_EXCHANGE: Record<string, string> = { ND: "NASD", NASDAQ: "NASD", NASD: "NASD", NY: "NYSE", NYSE: "NYSE", NA: "AMEX", AMEX: "AMEX", ARCA: "AMEX", NYSEARCA: "AMEX" };
+const US_EXCHANGE: Record<string, string> = { ND: "NASD", NASDAQ: "NASD", NASD: "NASD", NY: "NYSE", NYSE: "NYSE", NA: "AMEX", AMEX: "AMEX", ARCA: "AMEX", NYSEARCA: "AMEX", BATS: "AMEX" };
 
 function kisCredentials(environment: string, env: NodeJS.ProcessEnv = process.env) {
   if (!["mock", "live"].includes(environment)) throw new Error("KIS_ENV는 mock 또는 live여야 합니다.");
@@ -21,6 +21,14 @@ function kisCredentials(environment: string, env: NodeJS.ProcessEnv = process.en
 function number(value: unknown) {
   const parsed = Number(String(value ?? "").replaceAll(",", ""));
   return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function balanceQuantity(value: unknown) {
+  const parsed = Number(String(value ?? "").replaceAll(",", ""));
+  if (value == null || String(value).trim() === "" || !Number.isInteger(parsed) || parsed < 0) {
+    throw new Error("한투 잔고 수량 증빙 누락·형식 오류");
+  }
+  return parsed;
 }
 
 function executionNumber(value: unknown) {
@@ -86,7 +94,7 @@ class KisClient {
     this.environment = environment;
     this.baseUrl = baseUrl;
     this.fetch = options.fetchImpl || fetch;
-    this.timeoutMs = options.timeoutMs || 5_000;
+    this.timeoutMs = options.timeoutMs || (environment === "mock" ? 15_000 : 5_000);
     this.requestIntervalMs = options.requestIntervalMs ?? 1_100;
     this.rateLimitWaitMs = options.rateLimitWaitMs ?? 61_000;
     this.requestQueue = Promise.resolve();
@@ -293,9 +301,9 @@ class KisClient {
     return {
       estimatedAssets: number(summary.nass_amt || summary.tot_evlu_amt),
       totalEvaluation: number(summary.tot_evlu_amt || summary.nass_amt),
-      holdings: (result.output1 || []).filter((item: any) => number(item.hldg_qty) > 0).map((item: any) => ({
+      holdings: result.output1.filter((item: any) => balanceQuantity(item?.hldg_qty) > 0).map((item: any) => ({
         code: String(item.pdno || "").replace(/^A/, ""), name: item.prdt_name,
-        quantity: number(item.hldg_qty), tradableQuantity: number(item.ord_psbl_qty),
+        quantity: balanceQuantity(item.hldg_qty), tradableQuantity: balanceQuantity(item.ord_psbl_qty),
         price: number(item.prpr), evaluationAmount: number(item.evlu_amt), purchaseAmount: number(item.pchs_amt),
         profitLoss: number(item.evlu_pfls_amt), profitRate: number(item.evlu_pfls_rt),
       })),
@@ -367,9 +375,9 @@ class KisClient {
     if(result.continuation || !Array.isArray(result.output1)) throw new Error("미국 잔고 전체 조회 미완료");
     return {
       exchange: market,
-      holdings: (result.output1 || []).filter((item: any) => number(item.ovrs_cblc_qty) > 0).map((item: any) => ({
-        code: item.ovrs_pdno, name: item.ovrs_item_name, exchange, quantity: number(item.ovrs_cblc_qty),
-        tradableQuantity: number(item.ord_psbl_qty ?? item.ovrs_cblc_qty), price: number(item.now_pric2),
+      holdings: result.output1.filter((item: any) => balanceQuantity(item?.ovrs_cblc_qty) > 0).map((item: any) => ({
+        code: item.ovrs_pdno, name: item.ovrs_item_name, exchange, quantity: balanceQuantity(item.ovrs_cblc_qty),
+        tradableQuantity: balanceQuantity(item.ord_psbl_qty), price: number(item.now_pric2),
         evaluationAmount: number(item.ovrs_stck_evlu_amt), purchaseAmount: number(item.frcr_pchs_amt1),
         profitLoss: number(item.frcr_evlu_pfls_amt), profitRate: number(item.evlu_pfls_rt),
       })),
@@ -477,10 +485,10 @@ class KisClient {
       filledAt: null, source: `KIS:inquire-ccnl:${date}` }));
   }
 
-  async getUsOpenOrders({ exchange = "ND" }: any = {}) {
+  async getUsOpenOrders({ exchange = "ND", symbol = "" }: any = {}) {
     const rows = await this.getUsHistoryPages("/uapi/overseas-stock/v1/trading/inquire-nccs", this.trId("VTTS3018R", "TTTS3018R"), {
       OVRS_EXCG_CD: this.kisExchange(exchange), SORT_SQN: "DS", CTX_AREA_FK200: "", CTX_AREA_NK200: "" });
-    return rows.map(item => ({ orderNo: String(item.odno || ""), symbol: item.pdno,
+    return rows.filter((item: any) => !symbol || item.pdno === symbol).map(item => ({ orderNo: String(item.odno || ""), symbol: item.pdno,
       side: item.sll_buy_dvsn_cd === "01" ? "SELL" : item.sll_buy_dvsn_cd === "02" ? "BUY" : "",
       date: String(item.ord_dt || ""), remainingQuantity: executionNumber(item.nccs_qty), source: "KIS:inquire-nccs" }));
   }

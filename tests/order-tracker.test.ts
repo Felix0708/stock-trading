@@ -41,6 +41,16 @@ try {
   restarted.record({ ...secondDay, status: "FILLED", filledQuantity: 3 });
   assert.equal(restarted.list().find(o => o.requestId === "day1").filledQuantity, 2);
   assert.equal(restarted.list().find(o => o.requestId === "day2").filledQuantity, 3);
+  const old = restarted.record({ orderNo:"old", requestId:"old-signal", symbol:"TEST", market:"NASDAQ", environment:"mock", side:"BUY", createdAt:"2026-01-01T12:00:00Z", status:"ACCEPTED", reconciliationRequired:true, filledQuantity:0, remainingQuantity:2 });
+  assert.throws(()=>restarted.closeByOperator(String(old.storageKey),Number(old.revision)-1));
+  const closed=restarted.closeByOperator(String(old.storageKey),Number(old.revision));
+  assert.equal(closed.status,"CLOSED");assert.equal(closed.filledQuantity,0);
+  assert.equal(closed.reconciliationRequired,false);
+  assert(!restarted.pending().some(o=>o.requestId==="old-signal"));
+  assert(!restarted.markPreviousDayOrdersForReconciliation().some(o=>o.requestId==="old-signal"));
+  assert.equal((closed.operatorClosure as any).brokerTerminalReason,null);
+  assert.equal((closed.operatorClosure as any).previousRemainingQuantity,2);
+  assert.throws(()=>restarted.closeByOperator(String(closed.storageKey),Number(closed.revision)));
   console.log("order-tracker test OK");
 } finally {
   fs.rmSync(directory, { recursive: true, force: true });

@@ -22,6 +22,8 @@ const { probe, monitor, marker } = require("../scripts/monitor-health.cjs");
   assert.equal(cancellation.filledQuantity, 0);
   assert.equal(cancellation.reconciliationRequired, false);
   assert.equal(reconciliationPlan([pending], [{ ...cancelled, remainingQuantity: 51 }], "mock").updates.length, 0);
+  assert.equal(reconciliationPlan([pending], [{ ...cancelled, remainingQuantity: 51 }], "mock").conflicts.length, 1, "unchanged positive history is unresolved, not a clean reconciliation");
+  assert.equal(reconciliationPlan([{ ...pending, status: "CANCELLED", remainingQuantity: 0 }], [cancelled], "mock").updates[0].reconciliationRequired, false);
   assert.equal(reconciliationPlan([order], [{ ...row, date: "20260819" }], "mock").updates.length, 0);
   for (const bad of [{ ...row, filledQuantity: 52 }, { ...row, remainingQuantity: 1 }, { ...row, fillPrice: 0 }]) assert.equal(reconciliationPlan([order], [bad], "mock").updates.length, 0);
   assert.equal(reconciliationPlan([order], [row, row], "mock").conflicts.length, 1);

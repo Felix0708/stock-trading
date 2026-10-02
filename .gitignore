@@ -19,10 +19,20 @@ webhook-events.jsonl.*
 trading-state.json
 trading-decisions.jsonl
 kiwoom-orders.json
+kiwoom-orders.json.tmp
 .kiwoom-token-*.json
 .kis-token-*.json
 kis-orders.json
+kis-orders.json.tmp
 kis-signal-receipts.json
+kis-signal-receipts.json.tmp
+account-signal-receipts.json
+account-signal-receipts.json.tmp
+# Custom account filenames in the example profiles are private too.
+/*-orders.json
+/*-orders.json.tmp
+/*-signal-receipts.json
+/*-signal-receipts.json.tmp
 .paper-order-test-lock.json
 runtime.log
 .runtime/

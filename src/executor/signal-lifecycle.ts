@@ -7,10 +7,12 @@ const { tradingDay } = require("../trading/market-calendar");
 
 const STATUS = { RECEIVED: "신호 수신 · 계좌 확인 중", PROCESSING: "계좌·주문 조건 확인 중", APPROVAL: "BUY 승인 대기",
   ACCEPTED: "주문 접수", PARTIALLY_FILLED: "부분 체결", FILLED: "체결 완료", CANCEL_REQUESTED: "취소 확인 중",
-  CANCELLED: "취소 완료", EXPIRED: "만료", REJECTED: "증권사 거절", BLOCKED: "조건 미충족 · 주문 안 함",
+  CANCELLED: "취소 완료", CLOSED: "종료 · 현재 주문 없음 (사용자 확인)", EXPIRED: "만료", REJECTED: "증권사 거절", BLOCKED: "조건 미충족 · 주문 안 함",
   UNKNOWN: "접수 여부 미확인 · 재주문 차단", SUBMITTING: "주문 전송 중", DEFER_REQUIRED: "재확인 대기",
   SKIPPED_NO_POSITION: "미보유 · 주문 대상 아님", SKIPPED_EXISTING_POSITION: "기존 보유 · 중복 진입 안 함",
   SKIPPED_TIMEFRAME: "진입 시간봉과 다름 · 주문 대상 아님", SKIPPED_UNMANAGED_POSITION: "자동매매 보유분 없음",
+  SKIPPED_STRATEGY: "다른 전략/보유 사이클 · 기존 보유 보호",
+  SKIPPED_MANUAL_ONLY: "수동 전용 종목 · 자동매매 제외",
   SKIPPED_UNSUPPORTED_MARKET: "수신 완료 · 주문 미지원 시장",
   NO_ACTION: "관찰 신호 · 주문 대상 아님" };
 
@@ -21,8 +23,9 @@ function lifecycleBrokerState(entry, broker, receipts, now = Date.now()) {
   if (order) return { ...progress, ...order, status: order.status,
     next: order.reconciliationRequired ? "기존 조회 주기로 원주문 대조 · 과거 내역은 5분 간격 · 중복 재주문 차단" : ["ACCEPTED", "PARTIALLY_FILLED", "CANCEL_REQUESTED"].includes(order.status) ? "30초 주기로 체결 확인" : "",
     reason: [order.reconciliationRequired ? "주문 최종 상태 증빙 미확인 · 접수 상태만으로 체결·만료를 추정하지 않습니다." : "",
-      ({ QUERY_FAILED: "최근 조회 실패", NOT_FOUND: "최근 조회에서 일치 주문 없음", HISTORY_UNRESOLVED: "과거 이력은 조회됐으나 종료 증빙 없음",
-        HISTORY_ONLY_REQUIRES_REVIEW: "현재 미체결에는 없지만 과거 종료 증빙 부족 · 명세서 대조 필요 (자동 재주문 안 함)",
+      ({ OWNER_CONFIRMED_NOT_OPEN: "사용자가 현재 주문 없음을 확인 · 체결·취소·만료 사유를 추정하지 않음 · 재주문 안 함", QUERY_FAILED: "최근 조회 실패", NOT_FOUND: "최근 조회에서 일치 주문 없음", HISTORY_UNRESOLVED: "과거 이력은 조회됐으나 종료 증빙 없음",
+        HISTORY_ONLY_REQUIRES_REVIEW: "조회 범위 내 미체결 없음 · 원주문 종료 증빙은 부족 (자동 재주문 안 함)",
+        DATED_OPEN_ORDER_REQUIRES_REVIEW: "주문일 미체결 원장에 잔량 있음 · 현재 유효 여부와 종료 사유는 별도 확인 필요",
         OPEN_ORDER_REQUIRES_REVIEW: "현재 미체결에도 같은 주문번호 존재 · 날짜·종목 대조 필요" })[order.orderCheck?.reasonCode] || "",
       ({ SUBMITTING: "취소 전송 기록 있음 · 결과 확인 필요", REQUESTED: "취소 접수 · 완료 확인 전", UNKNOWN: "취소 응답 미확인 · 자동 재전송 안 함", REJECTED: "취소 거절 · 사유 확인 전 재전송 안 함" })[order.cancellation?.status] || "",
     ].filter(Boolean).join("\n") };

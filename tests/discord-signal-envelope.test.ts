@@ -40,4 +40,30 @@ assert.equal(encodeSignalEnvelope({ ...record, risk: { verdict: "NO_ACTION" } })
 assert.equal(decodeSignalEnvelope("Lazy Alpha"), null);
 assert.throws(() => decodeSignalEnvelope(`${encoded}broken`), /신호 봉투/);
 
+const evidence = {
+  ...record,
+  payload: { ...record.payload, max_stop: 7, sl_wide: false,
+    indicator_stock: { rs_rating: 89, rel_vol: 1.5, res_dist: null, energy_limit: 7, overheat: false, private_note: "omit" },
+    indicator_market: { bad: false, htf_volume: "ACCUMULATION", sector: "TEST", htf_above200: true },
+    indicator_position: { held: false, trail_sl: null, trim_n: 0, pyramid: 0, account_no: "omit" },
+    indicator_exit: { weak: false, no_trend: false, depth_atr: 0 },
+    indicator_setup: { stage: "COMPLETE", signals_n: 2 },
+    indicator_verdict: { checks_ok: 4, checks_total: 5 },
+  },
+};
+const carried = decodeSignalEnvelope(encodeSignalEnvelope(evidence)).payload;
+assert.equal(carried.max_stop, 7);
+assert.equal(carried.sl_wide, false);
+assert.equal(carried.indicator_stock.res_dist, null);
+assert.equal(carried.indicator_stock.rel_vol, 1.5);
+assert.equal(carried.indicator_stock.private_note, undefined);
+assert.equal(carried.indicator_position.held, false);
+assert.equal(carried.indicator_position.trail_sl, null);
+assert.equal(carried.indicator_position.account_no, undefined);
+assert.deepEqual(carried.indicator_market, evidence.payload.indicator_market);
+assert.deepEqual(carried.indicator_exit, evidence.payload.indicator_exit);
+assert.deepEqual(carried.indicator_setup, evidence.payload.indicator_setup);
+assert.equal(carried.indicator_verdict, undefined); // Long display-only prose is not order evidence.
+assert.equal(decodeSignalEnvelope(encoded).payload.indicator_stock, undefined); // No invented evidence for old envelopes.
+
 console.log("discord-signal-envelope test OK");

@@ -1,7 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { calculateTradingPerformance, harmonizePortfolioNames, syncAccountPortfolio, tradingPerformanceSnapshot, strategyComparison, formatStrategyComparisonMessage, sigmaBand } = require("../src/executor/account-portfolio");
+const { calculateTradingPerformance, harmonizePortfolioNames, syncAccountPortfolio, tradingPerformanceSnapshot, strategyComparison, formatTradingPerformanceMessage, formatStrategyComparisonMessage, sigmaBand } = require("../src/executor/account-portfolio");
 const { evaluateExecution } = require("../src/executor/trade-evaluation");
 
 const emptyBroker = (id, label): any => ({
@@ -26,8 +26,17 @@ const emptyBroker = (id, label): any => ({
     embeds: [{ title: "자동매매 누적 성과" }],
     edit: async (payload) => { performancePayload = payload; return { id: "performance-1" }; },
   };
+  const removed: string[] = [];
+  const recent = new Map<string, any>([["portfolio-1", oldMessage], ["performance-1", oldPerformanceMessage]]);
+  for (const [id, author, title] of [
+    ["comparison-1", "own-bot", "자동매매 전략 비교"],
+    ["comparison-2", "own-bot", "자동매매 전략 비교"],
+    ["other-bot", "another-bot", "자동매매 전략 비교"],
+    ["journal", "own-bot", "매매일지"],
+  ]) recent.set(id, { author: { id: author }, embeds: [{ title }], delete: async () => { removed.push(id); recent.delete(id); } });
   const channel = {
-    messages: { fetch: async () => new Map([["portfolio-1", oldMessage], ["performance-1", oldPerformanceMessage]]) },
+    client: { user: { id: "own-bot" } },
+    messages: { fetch: async () => recent },
     send: async () => { throw new Error("기존 포트폴리오 카드를 새 메시지로 만들면 안 됩니다."); },
   };
   const result = await syncAccountPortfolio(channel, [emptyBroker("KIWOOM", "키움"), emptyBroker("KIS", "한투")], "2026-08-26T00:00:00.000Z");
@@ -37,6 +46,10 @@ const emptyBroker = (id, label): any => ({
   assert.match(editedPayload.embeds[0].description, /키움 모의계좌/);
   assert.match(editedPayload.embeds[0].description, /한투 실계좌/);
   assert.match(performancePayload.embeds[0].description, /역대.*완료 0건/);
+  assert.doesNotMatch(performancePayload.embeds[0].description, /전략 비교|표본|정책 변경|증빙/);
+  assert.deepEqual(removed, ["comparison-1", "comparison-2"]);
+  await syncAccountPortfolio(channel, [emptyBroker("KIWOOM", "키움")], "2026-08-26T00:00:00.000Z");
+  assert.deepEqual(removed, ["comparison-1", "comparison-2"], "refresh must not recreate or repeatedly delete comparison cards");
   assert.equal(result.performance.length, 2);
   assert.deepEqual(result.performance[0].all, { count: 0, wins: 0, losses: 0, draws: 0, win_rate: null });
   const harmonized = harmonizePortfolioNames([
@@ -106,6 +119,11 @@ const emptyBroker = (id, label): any => ({
   assert.equal(separated.operational.length, 1);
   assert.deepEqual(separated.operational[0].evaluationIssues, ["운영 장애 증빙 test-incident"]);
   assert.match(JSON.stringify(formatStrategyComparisonMessage([incidentBroker])), /실제 손익·전체 승률에는 포함/);
+  const simplePerformance = formatTradingPerformanceMessage([incidentBroker], "2026-09-29T00:00:00Z");
+  assert.match(simplePerformance.embeds[0].description, /역대.*완료 1건 · 0승 1패 · 승률 0.0%/);
+  assert.match(simplePerformance.embeds[0].description, /실현손익 -\$40.00 · 실현수익률 -4.0%/);
+  assert.doesNotMatch(simplePerformance.embeds[0].description, /전략 비교|운영 장애|정책 변경|증빙/);
+  assert.match(simplePerformance.embeds[0].footer.text, /수수료·세금 제외/);
   assert.match(comparisonCard.embeds[0].fields[1].value, /실현손익 낙폭 \$40/);
   assert.equal(comparison.evaluation.eligible_count, 1);
   assert.equal(comparison.evaluation.cohorts[0].win_rate, 0);

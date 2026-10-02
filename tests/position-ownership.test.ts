@@ -9,6 +9,11 @@ const entry = { requestId: "entry", orderNo: "1", side: "BUY", entryType: "PAPER
 const sell = { receivedAt: "2026-09-02T00:00:00Z", payload: { ticker: "TEST", exchange: "NASDAQ", timeframe: "D", action: "SELL" }, risk: { verdict: "PAPER_EXIT" } };
 const preview = { currentPositionQuantity: 100, currentHoldings: [{ code: "TEST", quantity: 100, tradableQuantity: 100 }] };
 assert.equal(normalizedSymbol("AAPL"), "AAPL");
+const { manualOnly, manualOnlySymbols } = require("../src/trading/position-ownership");
+assert.deepEqual(manualOnlySymbols("intc, GOOGL,INTC"), ["INTC", "GOOGL"]);
+assert.throws(() => manualOnlySymbols("INTC,*"));
+assert.equal(manualOnly({ environment: "live", strategy: { manualOnlySymbols: ["INTC"] } }, "intc"), true);
+assert.equal(manualOnly({ environment: "mock", strategy: { manualOnlySymbols: ["INTC"] } }, "INTC"), false);
 assert.equal(normalizedSymbol("A005930"), "005930");
 assert.equal(sameTimeframe("D", "1D"), true);
 assert.equal(sameTimeframe("240", "4h"), true);

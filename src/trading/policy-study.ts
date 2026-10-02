@@ -3,11 +3,19 @@ const fs = require("node:fs"), path = require("node:path"), { createHash } = req
 const { normalizedTimeframe, normalizedSymbol, positionMarket } = require("./position-ownership");
 const { tradingDay } = require("./market-calendar");
 const POLICY_VERSION = "2026-09-14-mock-allocation-v2";
+const POLICY_FILES = ["trading", "brokers", "executor", "signals"].flatMap(directory =>
+  fs.readdirSync(path.join(__dirname, "..", directory)).filter(file => file.endsWith(".ts")).sort().map(file => `../${directory}/${file}`))
+  .concat("../discord/discord-signal-envelope.ts");
 function policyFingerprint(env = process.env) {
   const hash = createHash("sha256");
-  for (const file of ["position-sizer.ts", "position-ownership.ts", "trade-controller.ts", "paper-order-executor.ts", "../executor/account-executor.ts", "../executor/entry-allocation.ts", "../executor/broker-protection.ts", "../signals/signal-state-machine.ts", "../signals/nested-webhook.ts", "../signals/signal-normalizer.ts"]) {
+  if (env.ACCOUNT_CREDENTIALS_FILE) for (const file of ["scripts/account-credentials.cjs", "scripts/kiwoom-live-first-start.ts", "scripts/kiwoom-live-readiness.ts", "scripts/kiwoom-live-readonly.ts", "scripts/kiwoom-adopt-intc.ts", "scripts/run-service.cjs", "scripts/network-failure.cjs", "start-executor.sh", "start-kiwoom-live-first.sh", "start-kiwoom-live-resume.sh"]) { hash.update(file); hash.update(fs.readFileSync(path.join(__dirname, "../..", file))); }
+  for (const file of POLICY_FILES) {
     hash.update(file); hash.update(fs.readFileSync(path.join(__dirname, file)));
   }
+  for (const key of ["ACCOUNT_STRATEGY", "ACCOUNT_COST_BUFFER_BPS", "ACCOUNT_SLIPPAGE_BUFFER_BPS", "ACCOUNT_QUOTE_TIME_ZONE"]) hash.update(`${key}=${env[key] || "default"}\n`);
+  if (env.ACCOUNT_INSTRUMENT_METADATA_FILE) hash.update(fs.readFileSync(env.ACCOUNT_INSTRUMENT_METADATA_FILE));
+  if (env.ACCOUNT_MANUAL_ORDERS_FILE) hash.update(fs.readFileSync(env.ACCOUNT_MANUAL_ORDERS_FILE));
+  hash.update(`ACCOUNT_MANUAL_ONLY_SYMBOLS=${env.ACCOUNT_MANUAL_ONLY_SYMBOLS || ""}\n`);
   for (const key of ["ACCOUNT_ENTRY_ALLOCATION", "ACCOUNT_BROKER_PROTECTION", "KIS_LIVE_AFTER_MARKET_EXTENDED", "ACCOUNT_AUTO_CAP_RATIO", "ACCOUNT_MAX_OPEN_RISK_RATIO", "MAX_OPEN_POSITIONS", "PARTIAL_EXIT_1_RATIO", "PARTIAL_EXIT_2_RATIO", "BUY_APPROVAL_TTL_MINUTES", "ACCOUNT_SIGNAL_MAX_AGE_MINUTES", "KIS_SIGNAL_MAX_AGE_MINUTES"]) hash.update(`${key}=${env[key] || "default"}\n`);
   return hash.digest("hex");
 }
@@ -17,7 +25,7 @@ function assertLivePolicy(environments, readOnly, hash, env = process.env) {
 
 // A research deadline, not an order deadline. Reuse the exchange calendar, including holidays/DST.
 function nextDailyClose(exchange, at) {
-  if (!["KRX", "KOSPI", "KOSDAQ", "NASDAQ", "NYSE", "AMEX", "NYSEARCA", "ARCA"].includes(exchange)) return null;
+  if (!["KRX", "KOSPI", "KOSDAQ", "NASDAQ", "NYSE", "AMEX", "NYSEARCA", "ARCA", "BATS"].includes(exchange)) return null;
   const { domesticSessionClock, usSessionClock } = require("./paper-order-executor");
   const market = positionMarket(exchange), clock = market === "KRX" ? domesticSessionClock : usSessionClock;
   const sourceDate = clock(new Date(at)).date;

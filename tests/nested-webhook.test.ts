@@ -83,7 +83,17 @@ assert.equal(calculateWebhookPositionPreview({ ...record, payload: { ...p, atr_m
 const transported = decodeSignalEnvelope(encodeSignalEnvelope(record));
 assert.equal(transported.payload.grade, "GO"); assert.equal(transported.payload.htf, "D");
 assert.equal(transported.payload.trigger_price, 99); assert.equal(transported.payload.bar_time, wire.bar_time);
-assert.equal(transported.payload.indicator_position, undefined);
+for (const block of ["stock", "market", "position", "exit", "setup"]) {
+  for (const [key, value] of Object.entries(transported.payload[`indicator_${block}`])) {
+    assert.deepEqual(value, p[`indicator_${block}`][key]);
+  }
+}
+assert.deepEqual(transported.payload.indicator_position, p.indicator_position);
+assert.deepEqual(transported.payload.indicator_exit, p.indicator_exit);
+assert.equal(transported.payload.indicator_stock.rs_rating, p.indicator_stock.rs_rating);
+assert.equal(transported.payload.indicator_market.htf_volume, p.indicator_market.htf_volume);
+assert.equal(transported.payload.max_stop, p.max_stop);
+assert.equal(transported.payload.sl_wide, p.sl_wide);
 assert.equal(calculateWebhookPositionPreview(transported, account).quantity, go.quantity);
 assert.equal(entryReferencePrice(record), 99);
 assert.equal(entryReferencePrice({ ...record, outcome: { decision: "ADD_CANDIDATE" } }), 100);

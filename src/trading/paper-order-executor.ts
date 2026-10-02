@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const { setTimeout: delay } = require("node:timers/promises");
 const { refreshPaperOrder, trackPaperOrder } = require("./order-tracking");
-const { scopePositionPreview, managedPosition, normalizedSymbol, normalizedTimeframe } = require("./position-ownership");
+const { scopePositionPreview, managedPosition, normalizedSymbol, normalizedTimeframe, manualOnly } = require("./position-ownership");
 const { tradingDay } = require("./market-calendar");
 const { entryReferencePrice, executionGradeBlock } = require("../signals/nested-webhook");
 
@@ -19,7 +19,7 @@ function blocked(reason: string) {
 const US_EXCHANGE: Record<string, string> = {
   NASDAQ: "ND", ND: "ND",
   NYSE: "NY", NY: "NY",
-  AMEX: "NA", NYSEARCA: "NA", ARCA: "NA", NA: "NA",
+  AMEX: "NA", NYSEARCA: "NA", ARCA: "NA", NA: "NA", BATS: "NA",
 };
 
 function isUsMarketClosedError(error: unknown) {
@@ -194,8 +194,10 @@ function partialExitRatio(record: SignalRecord, options: ExecutorOptions) {
 function partialExitStage(record: SignalRecord) {
   const code = record.outcome?.signal?.signalCode;
   const level = record.outcome?.signal?.tpLevel;
-  if (code === "EXIT_PARTIAL_1" || (code === "TAKE_PROFIT" && level === 1)) return "TP1";
-  if (code === "EXIT_PARTIAL_2" || (code === "TAKE_PROFIT" && level === 2)) return "TP2";
+  if (code === "EXIT_PARTIAL_1") return "TREND_TRIM1";
+  if (code === "EXIT_PARTIAL_2") return "TREND_TRIM2";
+  if (code === "TAKE_PROFIT" && level === 1) return "TP1";
+  if (code === "TAKE_PROFIT" && level === 2) return "TP2";
   return null;
 }
 
@@ -220,6 +222,7 @@ function protectedUsBuyLimit(signalPrice: number, currentPrice: number) {
 }
 
 async function submitPaperOrder(record: SignalRecord, options: ExecutorOptions) {
+  if (manualOnly(options, record.payload?.ticker)) return blocked("수동 전용 종목 · 주문 송신 금지");
   if (record.payload?.paper_order_test === true) return null;
 
   const { payload, risk } = record;
@@ -307,12 +310,38 @@ async function submitPaperOrder(record: SignalRecord, options: ExecutorOptions) 
       const quote = await client.getUsQuote({ exchange: kiwoomExchange, symbol: payload.ticker });
       referencePrice = quote.currentPrice;
       limitPrice = protectedUsBuyLimit(Math.min(payload.price, entryReferencePrice(record)), referencePrice);
+      if (record.strategyId === "LA-4H-SELECTIVE-1.2") {
+        const { selectivePrice, selectiveSignalReason } = require("./selective-strategy");
+        const book = await client.getUsOrderBook({ exchange: kiwoomExchange, symbol: payload.ticker, timeZone: record.strategyConfig?.quoteTimeZone });
+        const fresh = selectivePrice(record, book);
+        if (fresh > payload.price) return blocked("최종 호가 상승 · 수량/위험 재계산 필요");
+        const reason = selectiveSignalReason({ ...record, payload: { ...payload, price: fresh } }, record.strategyConfig);
+        if (reason) return blocked(reason);
+        limitPrice = fresh;
+        const buyingPower = await client.getUsOrderableCash({ exchange: kiwoomExchange, symbol: payload.ticker, price: fresh });
+        if (quantity * fresh > buyingPower.cash || quantity > buyingPower.quantity) return blocked("최종 주문가능금액 감소 · 재계산 필요");
+        if (record.strategyConfig?.manualOrders?.length) {
+          const { manualOrderSnapshot, cashAfterReservations } = require("./manual-open-orders");
+          const snapshot = await manualOrderSnapshot(client, record.strategyConfig.manualOrders, options.tracker.list());
+          if (snapshot.digest !== record.strategyConfig.manualSnapshotDigest) return blocked("수동·미체결 주문 상태 변경 · 재계산 필요");
+          const equity = await client.getAccountEquity();
+          const cost = (record.strategyConfig.costBps + record.strategyConfig.slippageBps) / 10000;
+          const latestPower = await client.getUsOrderableCash({ exchange: kiwoomExchange, symbol: payload.ticker, price: fresh });
+          const available = cashAfterReservations(latestPower.cash, equity.cash, snapshot.pending, options.tracker.list(), cost);
+          if (quantity * fresh * (1 + cost) > available || quantity > latestPower.quantity) return blocked("수동 주문 예약금 반영 후 현금 부족 · 재계산 필요");
+        }
+      }
       const stopPrice = positionPreview?.stopPrice ?? payload.sl;
       if (Number.isFinite(stopPrice) && (referencePrice <= stopPrice || limitPrice <= stopPrice)) {
         return blocked("주문 직전 현재가가 손절 기준 이탈 · 매수 무효");
       }
       orderStrategy = "신호가·현재가 기준 상한 지정가";
     } else {
+      if (record.source === "LOCAL_TAKE_PROFIT") {
+        const quote = await client.getUsQuote({ exchange: kiwoomExchange, symbol: payload.ticker });
+        if (!(record.targetPrice > 0) || quote.currentPrice < record.targetPrice) return blocked("익절 목표 미도달 · 보호 재설정");
+        limitPrice = Math.max(payload.price, record.targetPrice);
+      }
       orderStrategy = record.originalSignalPrice !== undefined ? "주문 직전 현재가 지정가" : "신호가 지정가";
     }
     if (!canSubmit()) return blocked("자동매매 OFF · 주문 송신 중지");
@@ -336,6 +365,17 @@ async function submitPaperOrder(record: SignalRecord, options: ExecutorOptions) 
     positionEntryRequestId: record.positionEntryRequestId || positionPreview?.managedEntryRequestId,
     evaluationIssues: record.evaluationIssues || [],
     timeframe: payload.timeframe,
+    strategyId: record.strategyId || positionPreview?.strategyId,
+    cycleRiskCapKrw: positionPreview?.cycleRiskCapKrw,
+    entryBelow200: positionPreview?.entryBelow200 === true,
+    executionScale: positionPreview?.executionScale,
+    signalBarTime: payload.bar_time,
+    indicatorEntryBars: payload.indicator_position?.bars,
+    indicatorEntryHeld: payload.indicator_position?.held,
+    target1: payload.tp1, target2: payload.tp2,
+    executionDeadline: record.executionDeadline,
+    costBufferBps: positionPreview?.costBufferBps,
+    slippageBufferBps: positionPreview?.slippageBufferBps,
     policyVersion: record.policyVersion || "legacy",
     policyHash: record.policyHash || null,
     sizingContext: { sigmaZ: payload.sb_z_score, heatMultiplier: positionPreview?.heatMultiplier,

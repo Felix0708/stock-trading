@@ -42,6 +42,29 @@ async function assertNamedExecutorIsSkipped() {
   }
 }
 
+async function assertOperatorEntriesShareLock() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "stock-trading-operator-lock-"));
+  fs.copyFileSync(path.resolve(__dirname, "../start-executor.sh"), path.join(directory, "start-executor.sh"));
+  fs.writeFileSync(path.join(directory, ".env.account.live"), "# synthetic; no credentials\n");
+  const running = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  try {
+    const lock = spawnSync("/usr/bin/shlock", ["-f", path.join(directory, "stock-trading-executor-.env.account.live.lock"), "-p", String(running.pid)]);
+    assert.equal(lock.status, 0);
+    for (const mode of ["", "--operator-first-start", "--operator-resume", "--operator-adopt-intc"]) {
+      // The fixture contains no Node loader or entrypoint: lock rejection must happen first.
+      const result = spawnSync("sh", [path.join(directory, "start-executor.sh"), ".env.account.live", mode], {
+        encoding: "utf8", env: { ...process.env, TMPDIR: directory },
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stdout, /이미 실행 중/);
+    }
+  } finally {
+    running.kill();
+    fs.rmSync(directory, { recursive: true });
+  }
+}
+
 (async () => {
   const selected = spawnSync("sh", ["-c", ". ./scripts/use-project-node.sh; node --version"], {
     cwd: path.resolve(__dirname, ".."), encoding: "utf8", env: process.env,
@@ -51,5 +74,6 @@ async function assertNamedExecutorIsSkipped() {
   await assertSecondStartIsSkipped("start-signal.sh", "stock-trading-signal.lock");
   await assertSecondStartIsSkipped("start-executor.sh", "stock-trading-executor-empty.env.lock");
   await assertNamedExecutorIsSkipped();
+  await assertOperatorEntriesShareLock();
   console.log("start single-instance test OK");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

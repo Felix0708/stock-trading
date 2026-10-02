@@ -100,6 +100,24 @@ async function fakeFetch(url, options) {
   assert.equal((await client.getDomesticCash({ symbol: "005930", price: 80000 })).orderableAmount, 400000000);
   assert.equal((await client.placeDomesticMarketOrder({ side: "BUY", symbol: "005930", quantity: 1 })).orderNo, "1234");
   assert.equal((await client.getUsBalance({ exchange: "ND" })).holdings[0].code, "AAPL");
+  const balanceClient = new KisClient({ appKey: "a", appSecret: "b", accountNo: "12345678", fetchImpl: fakeFetch, requestIntervalMs: 0 });
+  for (const domestic of [true, false]) {
+    const quantityField = domestic ? "hldg_qty" : "ovrs_cblc_qty";
+    const read = () => domestic ? balanceClient.getDomesticBalance() : balanceClient.getUsBalance();
+    let row: any = { [quantityField]: "2", ord_psbl_qty: "0" };
+    balanceClient.request = async () => ({ output1: [row], output2: [] });
+    assert.equal((await read()).holdings[0].tradableQuantity, 0);
+    for (const missing of [undefined, null, "", "-", "NaN", "-1", "1.5"]) {
+      row = { [quantityField]: missing, ord_psbl_qty: "0" };
+      await assert.rejects(read(), /잔고 수량 증빙/);
+      row = { [quantityField]: "2", ord_psbl_qty: missing };
+      await assert.rejects(read(), /잔고 수량 증빙/);
+    }
+    row = { [quantityField]: "0" };
+    assert.equal((await read()).holdings.length, 0);
+    row = null;
+    await assert.rejects(read(), /잔고 수량 증빙/);
+  }
   assert.equal((await client.getUsBalances(["ND", "NY"])).length, 2);
   await Promise.all([client.getUsBalance({ exchange: "ND" }), client.getUsBalance({ exchange: "NY" })]);
   assert.equal(maxActiveRequests, 1);

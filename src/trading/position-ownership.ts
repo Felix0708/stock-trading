@@ -4,6 +4,16 @@ function normalizedSymbol(value) {
   return String(value || "").trim().toUpperCase().replace(/^A(?=\d{6}$)/, "");
 }
 
+function manualOnlySymbols(value = "") {
+  const symbols = String(value).split(",").map(normalizedSymbol).filter(Boolean);
+  if (symbols.some(s => !/^[A-Z][A-Z0-9.-]{0,11}$/.test(s))) throw Error("수동 전용 종목 설정 오류");
+  return [...new Set(symbols)];
+}
+
+function manualOnly(broker, symbol) {
+  return broker.environment === "live" && (broker.strategy?.manualOnlySymbols || []).includes(normalizedSymbol(symbol));
+}
+
 function positionMarket(value) {
   return ["KRX", "KOSPI", "KOSDAQ"].includes(String(value || "").toUpperCase()) ? "KRX" : "US";
 }
@@ -34,9 +44,25 @@ function emergencyExit(record) {
   return record.payload?.action === "SELL" && record.outcome?.signal?.signalCode === "EXIT_CRASH";
 }
 
+function signalFamily(record) {
+  const code = record?.outcome?.signal?.signalCode || record?.signalCode || "";
+  if (code.startsWith("MOMENTUM_")) return "MOMENTUM";
+  if (code.startsWith("PEG_")) return "PEG";
+  if (code.startsWith("RANGE_")) return "RANGE";
+  if (/^(ENTRY_|ADD_|EXIT_|TAKE_PROFIT|LOCAL_)/.test(code)) return "TREND";
+  return "LEGACY"; // Unknown historical strategies are not promoted into the new strategy.
+}
+
+function positionSignalBlock(record, position) {
+  if (record.positionEntryRequestId && record.positionEntryRequestId !== position.entryRequestId) return "종료되거나 교체된 보유 사이클";
+  if (emergencyExit(record)) return "";
+  if (signalFamily(record) !== position.family) return "다른 전략의 신호 · 현재 보유분 보호";
+  return "";
+}
+
 // ponytail: one strategy owns each broker/symbol; separate lots only if concurrent strategies are introduced.
 function managedPosition(orders, payload, environment = "mock") {
-  let position = { quantity: 0, timeframe: "", entryAt: 0, entryRequestId: "", stopPrice: 0, averagePrice: 0 };
+  let position = { quantity: 0, timeframe: "", entryAt: 0, entryRequestId: "", stopPrice: 0, averagePrice: 0, family: "LEGACY" };
   const relevant = orders.filter(order => sameInstrument(order, payload) && (order.environment || "mock") === environment)
     .sort((a, b) => orderTime(a) - orderTime(b));
   for (const order of relevant) {
@@ -44,14 +70,16 @@ function managedPosition(orders, payload, environment = "mock") {
     if (!Number.isInteger(quantity) || quantity <= 0) continue;
     if ((order.side === "BUY" || !order.side) && ["PAPER_ENTRY", "PAPER_ADD"].includes(order.entryType)) {
       if (!position.quantity) position = { quantity: 0, timeframe: normalizedTimeframe(order.timeframe),
-        entryAt: orderTime(order), entryRequestId: order.requestId || "", stopPrice: 0, averagePrice: 0 };
+        entryAt: orderTime(order), entryRequestId: order.requestId || "", stopPrice: 0, averagePrice: 0, family: signalFamily(order) };
       else if (!sameTimeframe(position.timeframe, order.timeframe)) position.timeframe = "";
+      if (position.family !== signalFamily(order)) position.family = "MIXED";
       const price = Number(order.fillPrice);
       position.averagePrice = price > 0 && (position.quantity === 0 || position.averagePrice > 0)
         ? (position.quantity * position.averagePrice + quantity * price) / (position.quantity + quantity) : 0;
       position.quantity += quantity;
       // Keep the entry stop unless a later valid add tightens it. This is a risk reference, not a broker stop order.
       if (Number(order.stopPrice) > 0) position.stopPrice = Math.max(position.stopPrice, Number(order.stopPrice));
+      if (Number(order.confirmedTrailStop) > 0) position.stopPrice = Math.max(position.stopPrice, Number(order.confirmedTrailStop));
     } else if (order.side === "SELL" || (!order.side && order.fullExit)) {
       position.quantity = Math.max(0, position.quantity - quantity);
     }
@@ -72,6 +100,8 @@ function scopePositionPreview(record, preview, orders, environment) {
     return { ...scoped, blocked: true, quantity: 0, reason: "자동매매 기록보다 실제 보유량이 적음 · 수동 매매/잔고 대조 필요" };
   }
   if (!existingRequired) return { ...scoped, blocked: true, quantity: 0, reason: "자동매매 관리 보유분 존재 · 중복 진입 차단" };
+  const familyBlock = positionSignalBlock(record, position);
+  if (familyBlock) return { ...scoped, blocked: true, quantity: 0, skipStatus: "SKIPPED_STRATEGY", reason: familyBlock };
   if (!emergencyExit(record) && !position.timeframe) {
     return { ...scoped, blocked: true, quantity: 0, reason: "진입 시간봉 기록 없음 또는 혼합 · 원본 대조 필요" };
   }
@@ -111,5 +141,5 @@ function restoreOrderSignalMetadata(orders, records) {
   });
 }
 
-module.exports = { normalizedSymbol, normalizedTimeframe, positionMarket, orderTime, sameInstrument,
-  sameTimeframe, emergencyExit, managedPosition, scopePositionPreview, restoreOrderSignalMetadata };
+module.exports = { normalizedSymbol, manualOnlySymbols, manualOnly, normalizedTimeframe, positionMarket, orderTime, sameInstrument,
+  sameTimeframe, emergencyExit, signalFamily, positionSignalBlock, managedPosition, scopePositionPreview, restoreOrderSignalMetadata };

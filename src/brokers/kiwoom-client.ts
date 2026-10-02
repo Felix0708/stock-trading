@@ -65,6 +65,11 @@ function transientHttpStatus(status: number) {
   return [408, 425, 429, 500, 502, 503, 504].includes(status);
 }
 
+function serviceDelayResponse(data: any) {
+  return data?.return_code !== 0
+    && /^\[2000\]\((?:RC9002:[\s\S]*|1:timeout)\)$/i.test(String(data?.return_msg || "").trim());
+}
+
 class KiwoomClient {
   accountIdentityKey() { return crypto.createHash("sha256").update(`${this.#baseUrl}:${this.#appKey}`).digest("hex"); }
   #appKey: string;
@@ -120,7 +125,7 @@ class KiwoomClient {
     }
   }
 
-  constructor({ appKey, secretKey, environment = "mock", fetchImpl = fetch, timeoutMs = 5000, tokenCacheFile }: any = {}) {
+  constructor({ appKey, secretKey, environment = "mock", fetchImpl = fetch, timeoutMs = environment === "mock" ? 10_000 : 5_000, tokenCacheFile }: any = {}) {
     if (!["mock", "live"].includes(environment)) throw new Error("KIWOOM_ENV는 mock 또는 live여야 합니다.");
     if (!appKey || !secretKey) throw new Error("키움 App Key와 App Secret이 필요합니다.");
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 30000) {
@@ -187,6 +192,18 @@ class KiwoomClient {
       throw retryTransient ? new Error(message) : uncertainOrderError(message);
     }
     const errorCode = responseErrorCode(data);
+    if (serviceDelayResponse(data)) {
+      // HTTP 200 can still be a broker-side timeout. Reads may recover, but an
+      // order timeout never proves rejection and must not cause resubmission.
+      if (!retryTransient) throw uncertainOrderError(`키움 ${this.#environmentLabel} 서비스 지연.`);
+      const readPath = ["/api/us/acnt", "/api/us/stkinfo", "/api/us/mrkcond", "/api/dostk/acnt", "/api/dostk/stkinfo", "/api/dostk/mrkcond"].includes(path)
+        || (path === "/api/us/ordr" && apiId === "ust31490");
+      if (readPath && transientAttempt < 2) {
+        await new Promise(resolve => setTimeout(resolve, 1000 * (transientAttempt + 1)));
+        return this.post(path, { continuation, canSubmit, apiId, body, authorization, retryAuthorization, retryRateLimit, retryTransient, transientAttempt: transientAttempt + 1 });
+      }
+      throw Object.assign(new Error(`키움 ${this.#environmentLabel} 서비스 지연이 재조회 후에도 지속됩니다.`), { brokerUnavailable: true });
+    }
     if (authorization && retryAuthorization && errorCode === 8005) {
       const rejectedToken = this.#token;
       this.#token = null;
@@ -201,6 +218,15 @@ class KiwoomClient {
     if (retryTransient && transientAttempt < 1 && transientHttpStatus(response.status)) {
       await new Promise((resolve) => setTimeout(resolve, response.status === 429 ? 1100 : 500));
       return this.post(path, { continuation, canSubmit, apiId, body, authorization, retryAuthorization, retryRateLimit, retryTransient, transientAttempt: transientAttempt + 1 });
+    }
+    // Live ust21050 explicitly reports an empty account result as code 20.
+    // Only this observed, terminal first-page response means "no open orders";
+    // no other broker error, failed HTTP response or partial page is an empty list.
+    if (response.status === 200 && path === "/api/us/acnt" && apiId === "ust21050"
+      && !continuation && response.headers.get("cont-yn") === "N" && data.return_code === 20
+      && /^\[2000\]\([^:]*:해당 계좌의\s*미체결내역이 없습니다\.\)$/.test(String(data.return_msg || ""))
+      && (data.result_list === undefined || (Array.isArray(data.result_list) && data.result_list.length === 0))) {
+      data = { ...data, return_code: 0, broker_return_code: 20, result_list: [] };
     }
     if (!response.ok || data.return_code !== 0) {
       const message = `키움 ${this.#environmentLabel} 요청 실패: ${data.return_msg || `HTTP ${response.status}`}`;
@@ -526,6 +552,29 @@ class KiwoomClient {
     };
   }
 
+  async getUsOrderBook({ exchange, symbol, timeZone }: any = {}) {
+    if (!["ND", "NY", "NA"].includes(exchange) || !/^[A-Z0-9.-]{1,12}$/.test(symbol)) throw Error("미국 호가 조회 입력 오류");
+    if (!["America/New_York", "Asia/Seoul"].includes(timeZone)) throw Error("호가 시간대 검증 필요");
+    const data = await this.post("/api/us/mrkcond", { apiId: "usa20101", authorization: true, body: { stex_tp: exchange, stk_cd: symbol } });
+    const now = new Date(), local = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+    const parts = Object.fromEntries(local.formatToParts(now).map(p => [p.type, p.value]));
+    const date = `${parts.year}${parts.month}${parts.day}`, time = `${parts.hour}:${parts.minute}`;
+    // Exchange timestamp, not HTTP receipt time, establishes freshness. Missing is not realtime.
+    if (String(data.dt) !== date || String(data.bid_tm) !== time) throw Error("현재 거래일·분의 호가 증빙 필요");
+    const bid = toOptionalNumber(data.buy_1bid, "매수1호가", true), ask = toOptionalNumber(data.sel_1bid, "매도1호가", true);
+    if (bid === null || ask === null || !(bid > 0) || !(ask >= bid)) throw Error("양방향 호가 누락 또는 역전");
+    return { bid, ask, currentPrice: Math.abs(toNumber(data.cur_prc, "현재가")), observedAt: Math.floor(now.getTime() / 60000) * 60000 };
+  }
+
+  async getUsOrderableCash({ exchange, symbol, price }: any = {}) {
+    if (!["ND", "NY", "NA"].includes(exchange) || !/^[A-Z0-9.-]{1,12}$/.test(symbol) || !Number.isFinite(price) || price <= 0) throw Error("주문가능금액 조회 입력 오류");
+    const data = await this.post("/api/us/ordr", { apiId: "ust31490", authorization: true,
+      body: { stex_tp: exchange, stk_cd: symbol, uv: price < 1 ? price.toFixed(4) : price.toFixed(2) } });
+    const cash = toOptionalNumber(data.min_ord_alowa, "미수불가 주문가능금액"), quantity = toOptionalNumber(data.min_ord_alowq, "미수불가 주문가능수량");
+    if (cash === null || cash < 0 || quantity === null || !Number.isInteger(quantity) || quantity < 0) throw Error("미수불가 주문가능금액·수량 증빙 필요");
+    return { cash: Math.min(cash, quantity * price), quantity };
+  }
+
   async placeUsLimitOrder({ side, exchange, symbol, quantity, price, canSubmit }: any = {}) {
     side = String(side || "").toUpperCase();
     exchange = String(exchange || "").toUpperCase();
@@ -604,7 +653,7 @@ class KiwoomClient {
       slby_tp: ({ ALL: "0", SELL: "1", BUY: "2" } as Record<string, string>)[side], stex_tp: exchange, stk_cd: symbol,
     });
     return rows.map((item: any) => {
-      const quantityNumber = String(item.frgn_trde_tp) === "35" ? toOptionalNumber : toExecutionNumber;
+      const quantityNumber = ["35", "00"].includes(String(item.frgn_trde_tp)) ? toOptionalNumber : toExecutionNumber;
       const filledQuantity = quantityNumber(item.cntr_qty, "미국주식 체결수량");
       const remainingQuantity = quantityNumber(item.ord_remnq, "미국주식 주문잔량");
       const rawStatus = String(item.ord_stat || "");
@@ -623,6 +672,7 @@ class KiwoomClient {
         rawStatus,
         ...(item.frgn_trde_tp !== undefined ? { brokerOrderType: String(item.frgn_trde_tp),
           brokerStopPrice: toOptionalNumber(item.stop_pric, "STOP가격"), orderTime: item.ord_time } : {}),
+        ...(item.ord_uv !== undefined ? { brokerLimitPrice: toOptionalNumber(item.ord_uv, "주문단가") } : {}),
         orderQuantity: quantityNumber(item.ord_qty, "미국주식 주문수량"),
         filledQuantity,
         remainingQuantity,
@@ -657,15 +707,21 @@ class KiwoomClient {
       remainingQuantity: toOptionalNumber(item.ord_remnq, "과거 잔량"), fillPrice: toNumber(item.cntr_uv, "과거 체결가"),
       date, orderTime: item.ord_time, brokerFillTime: item.cntr_time || null, filledAt: null,
       brokerOrderType: String(item.frgn_trde_tp || ""), brokerStopPrice: toOptionalNumber(item.stop_pric, "STOP가격"),
+      brokerLimitPrice: toOptionalNumber(item.ord_uv, "과거 주문단가"),
       rawStatus: item.ord_stat_nm, source: `KIWOOM:ust21150:${date}` }));
   }
 
-  async getUsOpenOrders({ exchange = "" }: any = {}) {
+  async getUsOpenOrders({ exchange = "", symbol = "", date = "" }: any = {}) {
     if (exchange && !["ND", "NY", "NA"].includes(exchange)) throw new Error("미국주식 거래소 오류");
-    const rows = await this.getUsAccountHistory("ust21050", { ord_dt: "", slby_tp: "0", stex_tp: exchange, stk_cd: "" });
+    if (date && !/^\d{8}$/.test(date)) throw new Error("미체결 조회 날짜 오류");
+    symbol = String(symbol || "").toUpperCase();
+    if (symbol && !/^[A-Z0-9.-]{1,12}$/.test(symbol)) throw new Error("미국주식 종목코드가 올바르지 않습니다.");
+    // An omitted ord_dt queries today, not all outstanding order dates.
+    const rows = await this.getUsAccountHistory("ust21050", { ord_dt: date, slby_tp: "0", stex_tp: exchange, stk_cd: symbol });
     return rows.map(item => ({ orderNo: String(item.ord_no || ""), symbol: item.stk_cd,
       side: item.slby_tp === "1" ? "SELL" : item.slby_tp === "2" ? "BUY" : "",
-      remainingQuantity: toOptionalNumber(item.ord_remnq, "현재 미체결 잔량"), source: "KIWOOM:ust21050" }));
+      date, remainingQuantity: toOptionalNumber(item.ord_remnq, "미체결 잔량"),
+      limitPrice: toOptionalNumber(item.ord_uv, "미체결 주문단가"), source: "KIWOOM:ust21050" }));
   }
 
   async getUsTransactions({ startDate, endDate, symbol = "", exchange = "ND" }: any) {

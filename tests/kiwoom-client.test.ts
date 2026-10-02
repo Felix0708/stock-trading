@@ -344,6 +344,28 @@ async function fakeFetch(url, options) {
   });
   assert.equal(await transientQueryClient.getDomesticAccountNumber(), "1234567890");
   assert.equal(transientQueryCount, 2);
+  for (const delayMessage of ["[2000](RC9002:모의투자 서비스가 지연되고 있습니다. 잠시후 재시도 바랍니다.)", "[2000](1:timeout)"]) {
+    let queryCalls = 0;
+    const delayed = new KiwoomClient({ appKey: "test", secretKey: "test", fetchImpl: async url => {
+      if (url.endsWith("/oauth2/token")) return new Response(JSON.stringify({ token: "test", expires_dt: "20991231235959", return_code: 0 }));
+      queryCalls++;
+      return new Response(JSON.stringify(queryCalls === 1 ? { return_code: 20, return_msg: delayMessage } : { acctNo: "1234567890", return_code: 0 }));
+    } });
+    assert.equal(await delayed.getDomesticAccountNumber(), "1234567890");
+    assert.equal(queryCalls, 2, "Explicit read delay should recover without failing the caller");
+    let orderCalls = 0;
+    const delayedOrder = new KiwoomClient({ appKey: "test", secretKey: "test", fetchImpl: async () => {
+      orderCalls++; return new Response(JSON.stringify({ return_code: 20, return_msg: delayMessage }));
+    } });
+    await assert.rejects(delayedOrder.post("/api/us/ordr", { apiId: "ust20000", retryTransient: false }), e => e.orderStatusUnknown === true);
+    assert.equal(orderCalls, 1, "Delayed order is never blindly resent");
+  }
+  let persistentCalls = 0;
+  const persistentDelay = new KiwoomClient({ appKey: "test", secretKey: "test", fetchImpl: async () => {
+    persistentCalls++; return new Response(JSON.stringify({ return_code: 20, return_msg: "[2000](1:timeout)" }));
+  } });
+  await assert.rejects(persistentDelay.post("/api/us/acnt", { apiId: "ust21070" }), e => e.brokerUnavailable === true);
+  assert.equal(persistentCalls, 3, "Bound retries rather than blocking the protection queue indefinitely");
   let maintenanceCalls = 0;
   const maintenance = new KiwoomClient({ appKey: "test", secretKey: "test", fetchImpl: async () => {
     maintenanceCalls++;
@@ -425,15 +447,47 @@ async function fakeFetch(url, options) {
     assert.equal(options.apiId, "ust21050");
     assert.equal(options.body.ord_dt, "");
     reads++;
-    return { result_list: reads === 1 ? [{ ord_no: "7", stk_cd: "TEST", slby_tp: "2", ord_remnq: "3" }] : [],
+    return { result_list: reads === 1 ? [{ ord_no: "7", stk_cd: "TEST", slby_tp: "2", ord_remnq: "3", ord_uv: "20.50" }] : [],
       pagination: { more: reads === 1, next: reads === 1 ? "next" : "" } };
   };
   const open = await openClient.getUsOpenOrders({ exchange: "ND" });
   assert.equal(reads, 2, "consume all outstanding-order pages");
   assert.equal(open[0].remainingQuantity, 3);
   assert.equal(open[0].side, "BUY");
+  assert.equal(open[0].limitPrice, 20.5);
+  reads = 0;
+  const openWithSymbol = await openClient.getUsOpenOrders({ exchange: "ND", symbol: "TEST" });
+  assert.equal(openWithSymbol[0].symbol, "TEST");
   await assert.rejects(openClient.getDomesticOrderExecutions({ date: "20000101" }), /過去|과거/);
   assert.equal(reads, 2, "never query today's reused ID for an old domestic order");
+  let datedReads = 0;
+  openClient.post = async (_path, options) => {
+    assert.equal(options.body.ord_dt, "20260901");
+    assert.equal(options.body.stk_cd, "TEST");
+    datedReads++;
+    return { result_list: [{ ord_no: "7", stk_cd: "TEST", slby_tp: "2", ord_remnq: "3" }], pagination: { more: false } };
+  };
+  const datedOpen = await openClient.getUsOpenOrders({ exchange: "ND", symbol: "TEST", date: "20260901" });
+  assert.equal(datedOpen[0].date, "20260901");
+  assert.equal(datedOpen[0].remainingQuantity, 3);
+  await assert.rejects(openClient.getUsOpenOrders({ date: "invalid" }), /날짜/);
+  const emptyBody = { return_code: 20, return_msg: "[2000](SYNTHETIC:해당 계좌의미체결내역이 없습니다.)" };
+  for (const variant of ["empty", "different-code", "different-message", "http-error", "partial", "nonempty"]) {
+    const emptyClient = new KiwoomClient({ appKey: "test", secretKey: "test", fetchImpl: async url => {
+      if (url.endsWith("/oauth2/token")) return new Response(JSON.stringify({ token: "token", expires_dt: "20991231235959", return_code: 0 }));
+      return new Response(JSON.stringify({ ...emptyBody,
+        ...(variant === "different-code" ? { return_code: 8005 } : {}),
+        ...(variant === "different-message" ? { return_msg: "인증 실패" } : {}),
+        ...(variant === "nonempty" ? { result_list: [{ ord_no: "test" }] } : {}) }),
+        { status: variant === "http-error" ? 403 : 200, headers: { "cont-yn": variant === "partial" ? "Y" : "N" } });
+    } });
+    if (variant === "empty") {
+      assert.deepEqual(await emptyClient.getUsOpenOrders(), []);
+      await assert.rejects(emptyClient.post("/api/us/acnt", { apiId: "ust21150", authorization: true }), /실패/);
+      await assert.rejects(emptyClient.post("/api/us/acnt", { apiId: "ust21050", authorization: true, continuation: "next" }), /실패/);
+    } else await assert.rejects(emptyClient.getUsOpenOrders(), /실패/);
+  }
+  assert.equal(datedReads, 1, "invalid dates must not fall back to today's query");
   console.log("kiwoom-client test OK");
 })().catch((error) => {
   console.error(error);

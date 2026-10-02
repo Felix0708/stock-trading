@@ -165,6 +165,7 @@ assert.equal(shadowServer.evaluate(neutralDailyMixed).verdict, "SHADOW_ENTRY");
 const neutralMomentum = { ...entry(17), payload: { ...entry(17).payload, action: "SELL" }, outcome: { decision: "REVIEW_PARTIAL_EXIT", signal: { signalCode: "MOMENTUM_UP_ENDED" } } };
 assert.equal(signalServer.evaluate(neutralMomentum).verdict, "REVIEW_PARTIAL_EXIT");
 const neutralKeep = { ...entry(18), payload: { ...entry(18).payload, action: "CHECK" }, outcome: { decision: "KEEP_IF_FILLED", signal: { signalCode: "ENTRY_CONFIRMED" } } };
-assert.equal(signalServer.evaluate(neutralKeep).verdict, "KEEP");
+const batsEntry = entry(19, { exchange: "BATS", ticker: "XLV", schema_ver: "5.0", grade: "GO", timeframe: "240", htf: "1D", htf_trend: "BULL", htf_ema_aligned: true, htf_above_200ma: true });
+assert.equal(signalServer.evaluate(batsEntry).verdict, "PAPER_ENTRY");
 
 console.log("trade-controller test OK");

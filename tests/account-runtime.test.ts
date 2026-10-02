@@ -66,6 +66,159 @@ function fixture(ids = ["KIS"], environment = "mock", readOnly = false, entryAll
 function message(r) { return { id: r.requestId, channelId: "signal", author: { id: "source", bot: true }, embeds: [{ footer: { text: encodeSignalEnvelope(r) } }] }; }
 
 (async () => {
+  // New selective profile uses fake APIs only; existing mock policy below remains unchanged.
+  const selectiveClock = clock;
+  clock = Date.parse("2026-09-08T17:31:20Z");
+  const selective = fixture(["KIWOOM"], "live"), sb: any = selective.brokers[0];
+  const selectiveId = require("../src/trading/selective-strategy").SELECTIVE;
+  sb.strategy = { id: selectiveId, costBps: 10, slippageBps: 10, quoteTimeZone: "America/New_York", instruments: {
+    TEST: { kind: "STOCK", sector: "Synthetic", source: "https://example.test", verifiedAt: new Date(clock).toISOString() },
+    NEXT: { kind: "STOCK", sector: "Other", source: "https://example.test", verifiedAt: new Date(clock).toISOString() },
+  } };
+  sb.protectionEnabled = true; sb.state.price = 100;
+  Object.assign(sb.overseasClient, { getUsCash: async () => ({ usd: 10000, usdExchangeRate: 1000 }),
+    getAccountEquity: async () => ({ equity: 20000 }),
+    getUsOrderableCash: async () => ({ cash: 10000, quantity: 100 }),
+    getUsOrderBook: async () => ({ bid: 99.9, ask: 100, currentPrice: 100, observedAt: clock }) });
+  const sr: any = record("selective-buy");
+  sr.receivedAt = "2026-09-08T17:30:01Z";
+  Object.assign(sr.payload, { schema_ver: "5.0", bar_time: Date.parse("2026-09-08T13:30Z"), price: 100, sl: 95, tp1: 115, tp2: 125,
+    max_stop: 7, sl_wide: false, conviction: "A", grade: "GO", htf: "D", htf_trend: "BULL", htf_ema_aligned: true, htf_above_200ma: true,
+    indicator_stock: { rs_rating: 90, rel_vol: 2, energy: 10, energy_limit: 20, overheat: false, sb_z: 1, res_dist: 20 },
+    indicator_market: { bad: false, htf_volume: "NEUTRAL" }, indicator_position: { held: true, bars: 0 } });
+  const accepted = await selective.runtime.execute(sb, structuredClone(sr));
+  assert.equal(accepted.status, "ACCEPTED"); assert.equal(sb.state.requests[0].quantity, 18);
+  assert.equal(accepted.strategyId, selectiveId); assert.equal(accepted.target1, 115); assert.equal(accepted.target2, 125);
+  // Confirmed manual orders coexist with live strategy; fake API only, no real orders.
+  for (const scenario of ["coexist", "changed", "cash-drop", "unknown"]) {
+    const f = fixture(["KIWOOM"], "live"), b: any = f.brokers[0];
+    const manual = { owner: "MANUAL", date: "20260908", exchange: "NY", orderNo: "800", symbol: "OTHER", side: "BUY", orderQuantity: 10, limitPrice: 20 };
+    b.strategy = { ...sb.strategy, manualOrders: [manual], instruments: { ...sb.strategy.instruments,
+      OTHER: { kind: "STOCK", sector: "Other", source: "https://example.test", verifiedAt: new Date(clock).toISOString() } } };
+    b.protectionEnabled = true; b.state.price = 100;
+    for (const key of ["getUsCash", "getUsOrderableCash", "getUsOrderBook"]) b.overseasClient[key] = sb.overseasClient[key];
+    let reads = 0, equityReads = 0, remaining = 10;
+    b.overseasClient.getAccountEquity = async () => ({ equity: 20000, cash: scenario === "cash-drop" && ++equityReads > 1 ? 201 : 10000 });
+    b.overseasClient.getUsHistoricalExecutions = async () => {
+      remaining = scenario === "changed" && ++reads > 1 ? 9 : 10;
+      return [{ ...manual, filledQuantity: 10 - remaining, remainingQuantity: remaining, brokerLimitPrice: 20, brokerOrderType: "00", rawStatus: "접수" }];
+    };
+    b.overseasClient.getUsOpenOrders = async () => [{ ...manual, orderNo: scenario === "unknown" ? "999" : "800", remainingQuantity: remaining }];
+    const r = structuredClone(sr); r.requestId = `manual-${scenario}`;
+    if (scenario === "unknown") await assert.rejects(f.runtime.execute(b, r), /목록 밖/);
+    else {
+      const result = await f.runtime.execute(b, r);
+      assert.equal(result.status, scenario === "coexist" ? "ACCEPTED" : "BLOCKED", scenario);
+    }
+    assert.equal(b.state.requests.length, scenario === "coexist" ? 1 : 0, scenario);
+    assert.equal(b.state.cancels, 0, "manual orders never cancelled");
+    assert(!b.tracker.list().some(o => o.symbol === "OTHER"), "manual positions never adopted");
+  }
+  const halfRuntime = fixture(["KIWOOM"], "live"), hb: any = halfRuntime.brokers[0];
+  hb.strategy = sb.strategy; hb.protectionEnabled = true; hb.state.price = 100;
+  for (const key of ["getUsCash", "getAccountEquity", "getUsOrderableCash", "getUsOrderBook"]) hb.overseasClient[key] = sb.overseasClient[key];
+  const halfSignal = structuredClone(sr); halfSignal.requestId = "selective-half"; halfSignal.payload.grade = "HALF";
+  assert.equal((await halfRuntime.runtime.execute(hb, halfSignal)).status, "ACCEPTED");
+  assert.equal(hb.state.requests[0].quantity, 9, "HALF reaches the API with half the GO quantity, not zero or quarter");
+  await halfRuntime.runtime.execute(hb, halfSignal); assert.equal(hb.state.requests.length, 1);
+  const belowRuntime = fixture(["KIWOOM"], "live"), bb: any = belowRuntime.brokers[0];
+  bb.strategy = sb.strategy; bb.protectionEnabled = true; bb.state.price = 100;
+  for (const key of ["getUsCash", "getAccountEquity", "getUsOrderableCash", "getUsOrderBook"]) bb.overseasClient[key] = sb.overseasClient[key];
+  const belowSignal = structuredClone(sr); belowSignal.requestId = "below-200"; belowSignal.payload.htf_above_200ma = false;
+  const belowOrder = await belowRuntime.runtime.execute(bb, belowSignal);
+  assert.equal(belowOrder.status, "ACCEPTED"); assert.equal(belowOrder.entryBelow200, true);
+  assert.equal(bb.state.requests[0].quantity, 9, "below-200 A/GO half size reaches fake broker");
+  const excluded = fixture(["KIWOOM"], "live"), eb: any = excluded.brokers[0];
+  eb.strategy = { ...sb.strategy, manualOnlySymbols: ["TEST"] }; eb.protectionEnabled = true;
+  eb.tracker.record({ ...accepted, status: "FILLED", filledQuantity: 18, remainingQuantity: 0, fillPrice: 100 });
+  for (const [action, verdict] of [["BUY", "PAPER_ENTRY"], ["BUY", "PAPER_ADD"], ["SELL", "PAPER_EXIT"], ["SELL", "PAPER_PARTIAL_EXIT"]]) {
+    const r = structuredClone(sr); r.requestId = `excluded-${verdict}`; r.payload.action = action; r.risk.verdict = verdict;
+    assert.equal((await excluded.runtime.execute(eb, r, { manual: true })).status, "SKIPPED_MANUAL_ONLY");
+    assert.equal((await excluded.runtime.executeOrDefer(eb, r)).status, "SKIPPED_MANUAL_ONLY");
+    excluded.receipts.putDeferred("KIWOOM", r, 60000);
+  }
+  await excluded.runtime.retryDeferred();
+  assert.equal(excluded.receipts.listDeferred().length, 0, "persisted queues cannot trade manual-only stocks");
+  await excluded.runtime.checkManagedStops();
+  const excludedMessage = structuredClone(sr); excludedMessage.requestId = "excluded-intake";
+  await excluded.runtime.processMessage(message(excludedMessage));
+  await excluded.runtime.retryInbox();
+  assert.equal(eb.state.requests.length, 0); assert.equal(eb.state.cancels, 0);
+  await selective.runtime.execute(sb, structuredClone(sr)); assert.equal(sb.state.requests.length, 1, "same signal does not submit twice");
+  assert.equal(selective.receipts.state.selective.initialBudgetKrw, 10000000);
+  const ownedSelective = sb.tracker.record({ ...accepted, status: "FILLED", filledQuantity: 18, remainingQuantity: 0, fillPrice: 100 });
+  sb.state.holdings = [{ code: "TEST", quantity: 18, tradableQuantity: 18, evaluationAmount: 1800, currentPrice: 100, purchaseAmount: 1800 }];
+  for (const code of ["MOMENTUM_SELL", "PEG_SELL", "RANGE_BREAKDOWN"]) {
+    const other: any = record(code, "SELL"); other.outcome.signal.signalCode = code;
+    assert.equal((await selective.runtime.execute(sb, other)).status, "SKIPPED_STRATEGY");
+    assert.equal(sb.state.cancels, 0); assert.equal(sb.state.requests.length, 1);
+  }
+  // A confirmed tighter STOP stays in place while a selective add is sent.
+  sb.tracker.record({ ...ownedSelective, confirmedTrailStop: 100, target1: 120, target2: 125 });
+  const selectiveStop = sb.tracker.record({ orderNo: "selective-stop", requestId: "selective-stop", market: "NASDAQ", symbol: "TEST", side: "SELL", environment: "live",
+    status: "ACCEPTED", orderStyle: "BROKER_STOP", stopPrice: 100, remainingQuantity: 18, filledQuantity: 0, protectionEntryId: sr.requestId,
+    orderQuantity: 18, brokerOrderType: "35", brokerStopPrice: 100, fillPrice: 0,
+    orderTime: new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Seoul", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }).format(new Date()),
+    protectionVerifiedAt: new Date().toISOString() });
+  sb.state.executions = [{ ...selectiveStop }];
+  sb.state.price = 103; sb.state.holdings[0].currentPrice = 103;
+  sb.overseasClient.getUsOrderBook = async () => ({ bid: 102.9, ask: 103, currentPrice: 103, observedAt: clock });
+  const add: any = structuredClone(sr); add.requestId = "selective-add"; add.risk.verdict = "PAPER_ADD"; add.payload.price = 103; add.payload.sl = 100;
+  clock += 1000; add.receivedAt = new Date().toISOString();
+  add.outcome.signal.signalCode = "ADD_PYRAMID"; add.payload.tp1 = 120;
+  const rejectedAdd = structuredClone(add); rejectedAdd.requestId = "rejected-add"; rejectedAdd.payload.grade = "WAIT";
+  const rejection = await selective.runtime.execute(sb, rejectedAdd);
+  assert.equal(rejection.status, "BLOCKED");
+  assert.equal(rejection.reason, "GO/HALF·S/A/B만 진입", "retain the real rejection instead of claiming a held stock is absent");
+  const adding = await selective.runtime.execute(sb, add);
+  assert.equal(adding.status, "ACCEPTED", JSON.stringify(adding)); assert.equal(sb.state.requests.at(-1).quantity, 9);
+  assert.equal(sb.state.cancels, 0, "add must not cancel existing protective stop");
+  // Closing-bar BUY follows the original live aftermarket policy, including persisted old batches.
+  clock = Date.parse("2026-09-08T20:00:10Z");
+  const after = fixture(["KIWOOM"], "live"), ab: any = after.brokers[0];
+  ab.strategy = sb.strategy; ab.protectionEnabled = true; ab.state.price = 100;
+  for (const key of ["getUsCash", "getAccountEquity", "getUsOrderableCash"]) ab.overseasClient[key] = sb.overseasClient[key];
+  ab.overseasClient.getUsOrderBook = async () => ({ bid: 99.9, ask: 100, currentPrice: 100, observedAt: clock });
+  const afterRecord = structuredClone(sr); afterRecord.requestId = "after-entry";
+  afterRecord.payload.bar_time = Date.parse("2026-09-08T17:30Z"); afterRecord.receivedAt = new Date().toISOString();
+  const batchKey = `KIWOOM:${afterRecord.payload.bar_time}`;
+  after.receipts.state.selectiveBatches = { [batchKey]: Date.parse("2026-09-09T13:31Z") };
+  await after.runtime.processMessage(message(afterRecord));
+  assert.equal(ab.state.requests.length, 0, "retain 60-second candidate collection");
+  assert.equal(after.receipts.state.selectiveBatches[batchKey], clock + 60000, "clamp old next-session batch");
+  clock += 61000; await after.runtime.retryInbox();
+  assert.equal(ab.state.requests.length, 1, `fresh closing-bar BUY executes after-hours: ${JSON.stringify(after.receipts.state.signals)}`);
+  await after.runtime.retryInbox(); assert.equal(ab.state.requests.length, 1, "no duplicate on retry");
+  // SELL sessions apply to trend trims too; targets are now resting orders, not price-triggered server sells.
+  const targetRuntime = fixture(["KIWOOM"], "live"), tb: any = targetRuntime.brokers[0];
+  tb.strategy = sb.strategy; tb.protectionEnabled = true; tb.state.price = 116;
+  tb.tracker.record({ ...ownedSelective }); tb.tracker.record({ ...selectiveStop });
+  tb.state.executions = [{ ...selectiveStop }];
+  tb.state.holdings = [{ ...sb.state.holdings[0], currentPrice: 116 }];
+  assert.equal(require("../src/executor/managed-exits").managedExitRecord(tb, targetRuntime.receipts, sr.payload, 116), null);
+  const target: any = record("trend-trim-after", "SELL");
+  target.outcome = { decision: "PARTIAL_EXIT_CANDIDATE", signal: { signalCode: "EXIT_PARTIAL_1" } };
+  target.risk = { verdict: "PAPER_PARTIAL_EXIT" };
+  await targetRuntime.runtime.executeOrDefer(tb, target);
+  assert.equal(tb.state.cancels, 1); assert.equal(tb.state.requests.length, 0, "TP waits for STOP cancellation proof");
+  tb.state.executions = [{ ...selectiveStop, status: "CANCELLED", rawStatus: "취소완료", remainingQuantity: 0, filledQuantity: 2, fillPrice: 99 }];
+  tb.state.holdings[0].quantity = 16; tb.state.holdings[0].tradableQuantity = 16;
+  clock += 60001; await targetRuntime.runtime.retryDeferred();
+  assert.equal(tb.state.requests.length, 1); assert.equal(tb.state.requests[0].quantity, 4, "TP uses remaining owned quantity after racing STOP fills");
+  assert.equal(tb.state.requests[0].price >= 115, true);
+  await targetRuntime.runtime.execute(tb, target); assert.equal(tb.state.requests.length, 1);
+  assert.equal(targetRuntime.receipts.partialExitBlocked("KIWOOM", { ...target, outcome: { signal: { signalCode: "TAKE_PROFIT", tpLevel: 1 } } }), false, "trend trim does not consume TP1");
+  const lateSelective = structuredClone(sr); lateSelective.requestId = "late-selective";
+  clock += 300000;
+  assert.equal((await selective.runtime.execute(sb, lateSelective)).status, "EXPIRED");
+  clock = Date.parse("2026-09-09T13:30Z");
+  const expiredAfter = structuredClone(afterRecord); expiredAfter.requestId = "expired-after-entry";
+  after.receipts.receive(expiredAfter, "old-message", 86400000);
+  after.receipts.state.selectiveBatches[batchKey] = clock + 60000;
+  await after.runtime.retryInbox();
+  assert.equal(ab.state.requests.length, 1, "saved closing-bar signal must not buy next morning");
+  assert.equal(after.receipts.state.signals[expiredAfter.requestId].progress.KIWOOM.status, "EXPIRED");
+  clock = selectiveClock;
   // Japanese transport is consumed and recorded, never turned into a US order or retry.
   for (const side of ["BUY", "SELL"]) for (const verdict of ["BLOCKED_EXCHANGE", side === "BUY" ? "PAPER_ENTRY" : "PAPER_EXIT"]) {
     const f = fixture(["KIS", "KIWOOM"]);
@@ -236,7 +389,7 @@ function message(r) { return { id: r.requestId, channelId: "signal", author: { i
       const sellReview = fixture(["KIWOOM", "KIS"]);
       for (const b of sellReview.brokers) {
         b.state.orders.push({ orderNo: `entry-${b.id}`, requestId: `position-${b.id}`, symbol: "TEST", market: "NASDAQ",
-          side: "BUY", entryType: "PAPER_ENTRY", timeframe: "240", status: "FILLED", orderQuantity: 10,
+          side: "BUY", entryType: "PAPER_ENTRY", signalCode: "ENTRY_STANDARD", timeframe: "240", status: "FILLED", orderQuantity: 10,
           filledQuantity: 10, remainingQuantity: 0, fillPrice: 100, createdAt: new Date(clock - 60_000).toISOString() });
         b.state.holdings = [{ code: "TEST", quantity: 10, evaluationAmount: 1200, purchaseAmount: 1000 }];
         b.state.failBalance = true;
@@ -290,7 +443,7 @@ function message(r) { return { id: r.requestId, channelId: "signal", author: { i
     const priority = fixture();
     const pb = priority.brokers[0];
     pb.state.orders.push({ orderNo: "owned", requestId: "owned-position", symbol: "HOLD", market: "NASDAQ",
-      side: "BUY", entryType: "PAPER_ENTRY", timeframe: "240", status: "FILLED", orderQuantity: 10,
+      side: "BUY", entryType: "PAPER_ENTRY", signalCode: "ENTRY_STANDARD", timeframe: "240", status: "FILLED", orderQuantity: 10,
       filledQuantity: 10, remainingQuantity: 0, fillPrice: 100, createdAt: new Date(clock - 60000).toISOString() });
     pb.state.holdings = [{ code: "HOLD", quantity: 10, evaluationAmount: 1200, purchaseAmount: 1000 }];
     const firstBuy = record("priority-buy"), laterSell = record("priority-sell", "SELL");
@@ -468,7 +621,7 @@ function message(r) { return { id: r.requestId, channelId: "signal", author: { i
   for (const broker of sessions.brokers) {
     broker.state.holdings = [{ code: "TEST", quantity: 122, tradableQuantity: 122, evaluationAmount: 12200, purchaseAmount: 12200 }];
     broker.tracker.record({ orderNo: "initial", market: "NASDAQ", symbol: "TEST", environment: "mock", side: "BUY",
-      entryType: "PAPER_ENTRY", timeframe: "240", status: "FILLED", filledQuantity: 122, fillPrice: 100,
+      entryType: "PAPER_ENTRY", signalCode: "ENTRY_STANDARD", timeframe: "240", status: "FILLED", filledQuantity: 122, fillPrice: 100,
       createdAt: new Date(clock - 86400000).toISOString() });
     await sessions.runtime.executeOrDefer(broker, structuredClone(partial));
     // Existing legacy AFTER retries survive unchanged, but no longer bypass account hours.
@@ -639,7 +792,7 @@ function message(r) { return { id: r.requestId, channelId: "signal", author: { i
 
   const exit = fixture(); const b = exit.brokers[0];
   b.state.holdings = [{ code: "TEST", quantity: 2, tradableQuantity: 2, evaluationAmount: 200, purchaseAmount: 180 }];
-  const pendingBuy = { orderNo: "99", market: "NASDAQ", symbol: "TEST", side: "BUY", entryType: "PAPER_ENTRY", timeframe: "240", fillPrice: 90, orderQuantity: 5, filledQuantity: 2, remainingQuantity: 3, status: "PARTIALLY_FILLED" };
+  const pendingBuy = { orderNo: "99", market: "NASDAQ", symbol: "TEST", side: "BUY", entryType: "PAPER_ENTRY", signalCode: "ENTRY_STANDARD", timeframe: "240", fillPrice: 90, orderQuantity: 5, filledQuantity: 2, remainingQuantity: 3, status: "PARTIALLY_FILLED" };
   b.tracker.record(pendingBuy); b.state.executions = [{ ...pendingBuy }];
   await exit.runtime.executeOrDefer(b, record("exit", "SELL"));
   assert.equal(b.state.cancels, 1);
@@ -655,7 +808,7 @@ function message(r) { return { id: r.requestId, channelId: "signal", author: { i
   const protectedExit = fixture(["KIWOOM"]), pb = protectedExit.brokers[0];
   pb.protectionEnabled = true;
   pb.state.holdings = [{ code: "TEST", quantity: 5, tradableQuantity: 0, evaluationAmount: 500, purchaseAmount: 500 }];
-  pb.tracker.record({ orderNo: "owned", requestId: "owned", market: "NASDAQ", symbol: "TEST", side: "BUY", entryType: "PAPER_ENTRY", environment: "mock",
+  pb.tracker.record({ orderNo: "owned", requestId: "owned", market: "NASDAQ", symbol: "TEST", side: "BUY", entryType: "PAPER_ENTRY", signalCode: "ENTRY_STANDARD", environment: "mock",
     timeframe: "240", status: "FILLED", filledQuantity: 5, fillPrice: 100, stopPrice: 90, createdAt: new Date(clock - 10000).toISOString() });
   const stop = { orderNo: "stop1", requestId: "protection", market: "NASDAQ", symbol: "TEST", exchange: "ND", side: "SELL", environment: "mock",
     timeframe: "240", status: "ACCEPTED", orderQuantity: 5, filledQuantity: 0, remainingQuantity: 5, fillPrice: 0, stopPrice: 90,
@@ -685,7 +838,7 @@ function message(r) { return { id: r.requestId, channelId: "signal", author: { i
     for (const id of ["KIWOOM", "KIS"]) {
       const scoped = fixture([id], environment), broker = scoped.brokers[0];
       broker.state.holdings = [{ code: "TEST", quantity: 100, tradableQuantity: 100, evaluationAmount: 10000, purchaseAmount: 9000 }];
-      const entry = { orderNo: "owned-entry", requestId: "owned-entry", market: "NASDAQ", symbol: "TEST", side: "BUY", entryType: "PAPER_ENTRY",
+      const entry = { orderNo: "owned-entry", requestId: "owned-entry", market: "NASDAQ", symbol: "TEST", side: "BUY", entryType: "PAPER_ENTRY", signalCode: "ENTRY_STANDARD",
         status: "FILLED", filledQuantity: 10, fillPrice: 100, stopPrice: 90, timeframe: "1D", environment, createdAt: "2026-09-01T00:00:00Z", statusMessageId: "done" };
       broker.tracker.record(entry);
       const otherFrame = await scoped.runtime.executeOrDefer(broker, record("other-frame", "SELL"));

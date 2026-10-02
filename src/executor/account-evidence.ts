@@ -161,7 +161,8 @@ async function refreshAccountEquity(broker, file, now = new Date(), force = fals
 
 function reconciliationPlan(orders, rows, environment) {
   const updates = [], conflicts = [];
-  for (const order of orders.filter(item => (item.environment || "mock") === environment && item.market !== "KRX" && item.orderStyle !== "BROKER_STOP")) {
+  for (const order of orders.filter(item => (item.environment || "mock") === environment && item.market !== "KRX"
+    && !["BROKER_STOP", "BROKER_TP"].includes(item.orderStyle) && item.source !== "OPERATOR_ADOPTED_POSITION")) {
     const matching = rows.filter(row => String(row.orderNo).replace(/^0+/, "") === String(order.orderNo).replace(/^0+/, "")
       && normalizedSymbol(row.symbol) === normalizedSymbol(order.symbol) && executionDateMatches(order, row) && row.side === order.side);
     if (!matching.length) continue;
@@ -174,13 +175,14 @@ function reconciliationPlan(orders, rows, environment) {
       || (row.filledQuantity > 0 && !(row.fillPrice > 0))) {
       conflicts.push({ symbol: order.symbol, reason: "수량·가격·정정주문 증빙 대조 필요" }); continue;
     }
+    // Report unresolved history even when the broker repeats unchanged quantities.
+    if (row.remainingQuantity > 0) { conflicts.push({ symbol: order.symbol, reason: "과거 주문 잔량 종료 여부 미확인" }); continue; }
     const changed = row.filledQuantity !== Number(order.filledQuantity || 0)
       || (row.filledQuantity > 0 && Math.abs(row.fillPrice - Number(order.fillPrice || 0)) > 0.00001)
-      || (row.remainingQuantity === 0 && ["ACCEPTED", "PARTIALLY_FILLED", "CANCEL_REQUESTED", "UNKNOWN"].includes(order.status));
+      || (row.remainingQuantity === 0 && (order.reconciliationRequired || ["ACCEPTED", "PARTIALLY_FILLED", "CANCEL_REQUESTED", "UNKNOWN"].includes(order.status)));
     const costChanged = row.executionCosts && JSON.stringify(row.executionCosts) !== JSON.stringify(order.executionCosts);
     if (!changed && !costChanged) continue;
     // Corrections require broker evidence, never a difference between two balance numbers.
-    if (row.remainingQuantity > 0) { conflicts.push({ symbol: order.symbol, reason: "과거 주문 잔량 종료 여부 미확인" }); continue; }
     updates.push({ ...order, ...(costChanged ? { executionCosts: row.executionCosts } : {}), ...(changed ? { filledQuantity: row.filledQuantity, remainingQuantity: 0, fillPrice: row.fillPrice,
       status: row.filledQuantity === row.orderQuantity ? "FILLED" : "CANCELLED",
       reconciliationRequired: false, expirationReason: null, rawStatus: row.rawStatus || "증권사 과거 체결 증빙 확인", resultAt: row.filledAt || null,
@@ -250,7 +252,7 @@ async function collectBrokerEvidence(broker, now = new Date()) {
   const targets = [...new Map(orders.filter(o => o.market !== "KRX" && affected.has(o.symbol)).flatMap(o => {
     const dates = broker.id === "KIWOOM" ? [koreanDate(o.createdAt), koreanDate(o.createdAt, "America/New_York")] : [koreanDate(o.createdAt, "America/New_York")];
     return [...new Set(dates)].map(date => {
-    const target = { date, exchange: o.exchange || ({ NASDAQ: "ND", NYSE: "NY", AMEX: "NA" })[o.market],
+    const target = { date, exchange: o.exchange || ({ NASDAQ: "ND", NYSE: "NY", AMEX: "NA", ARCA: "NA", NYSEARCA: "NA", BATS: "NA" })[o.market],
       ...(broker.id === "KIWOOM" ? { symbol: normalizedSymbol(o.symbol) } : {}) };
     return [`${target.date}:${target.exchange}:${target.symbol || ""}`, target];
     });
@@ -268,7 +270,7 @@ async function collectBrokerEvidence(broker, now = new Date()) {
   try {
     // Kiwoom mock rejects an empty ticker despite the history documentation's all-symbol option.
     const scopes = broker.id === "KIWOOM" ? [...new Map<string, { symbol: string; exchange: string }>(orders.filter(o => o.market !== "KRX").map(o => {
-      const scope = { symbol: normalizedSymbol(o.symbol), exchange: o.exchange || ({ NASDAQ: "ND", NYSE: "NY", AMEX: "NA" })[o.market] };
+      const scope = { symbol: normalizedSymbol(o.symbol), exchange: o.exchange || ({ NASDAQ: "ND", NYSE: "NY", AMEX: "NA", ARCA: "NA", NYSEARCA: "NA", BATS: "NA" })[o.market] };
       return [`${scope.exchange}:${scope.symbol}`, scope];
     })).values()] : [{}];
     for (const scope of scopes) transactions.push(...await overseas.getUsTransactions({ startDate: historyStart, endDate: koreanDate(now), ...scope }));

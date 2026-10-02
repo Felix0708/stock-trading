@@ -62,7 +62,7 @@ function exchangeCode(value) {
   if (["KRX", "KOSPI", "KOSDAQ"].includes(exchange)) return "KRX";
   if (["NASDAQ", "NASD", "ND"].includes(exchange)) return "NASDAQ";
   if (["NYSE", "NY"].includes(exchange)) return "NYSE";
-  if (["AMEX", "ARCA", "NYSEARCA", "NA"].includes(exchange)) return "AMEX";
+  if (["AMEX", "ARCA", "NYSEARCA", "NA", "BATS"].includes(exchange)) return "AMEX";
   return exchange;
 }
 

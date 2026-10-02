@@ -72,12 +72,28 @@ class OrderTracker {
     return this.list().filter((order) => PENDING_STATUSES.has(order.status));
   }
 
+  // Explicit owner confirmation, never inferred from an empty balance/open-order response.
+  closeByOperator(storageKey: string, expectedRevision: number, now = new Date()): TrackedOrder {
+    const order = this.snapshot().orders[storageKey];
+    if (!order || order.revision !== expectedRevision || order.environment !== "mock"
+      || order.side !== "BUY" || order.orderStyle === "BROKER_STOP"
+      || !PENDING_STATUSES.has(order.status) || !order.reconciliationRequired
+      || tradingDate(new Date(String(order.createdAt)), order.market) >= tradingDate(now, order.market)) {
+      throw new Error("운영자 종료 대상 또는 버전 불일치");
+    }
+    return this.record({ ...order, status: "CLOSED", reconciliationRequired: false,
+      operatorClosure: { confirmedAt: now.toISOString(), basis: "OWNER_CONFIRMED_NOT_OPEN", previousStatus: order.status,
+        previousRemainingQuantity: order.remainingQuantity, brokerTerminalReason: null },
+      remainingQuantity: 0, reason: "사용자 확인: 현재 걸려 있지 않은 과거 주문 · 종료 사유 추정 없음 · 재주문 없음",
+      orderCheck: { reasonCode: "OWNER_CONFIRMED_NOT_OPEN", lastSuccessAt: now.toISOString() } });
+  }
+
   markPreviousDayOrdersForReconciliation(now = new Date()): TrackedOrder[] {
     const state = this.snapshot();
     const unresolved: TrackedOrder[] = [];
     for (const order of Object.values(state.orders)) {
       const updatedAt = new Date(String(order.createdAt || order.updatedAt || ""));
-      if (order.orderStyle === "BROKER_STOP" || order.reconciliationRequired || !PENDING_STATUSES.has(order.status) || Number.isNaN(updatedAt.getTime())) continue;
+      if (["BROKER_STOP", "BROKER_TP"].includes(String(order.orderStyle)) || order.reconciliationRequired || !PENDING_STATUSES.has(order.status) || Number.isNaN(updatedAt.getTime())) continue;
       if (tradingDate(updatedAt, order.market) >= tradingDate(now, order.market)) continue;
       state.revision += 1;
       const saved = {

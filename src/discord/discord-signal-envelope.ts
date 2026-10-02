@@ -18,7 +18,30 @@ const PAYLOAD_FIELDS = [
   "atr_multiple", "atr_dot", "atr_dot_threshold", "sb_z_score", "paper_order_test",
   "schema_ver", "bar_time", "htf", "htf_trend", "htf_ema_aligned", "htf_above_200ma",
   "grade", "grade_why", "trigger_price", "tp1", "tp2", "setup_stage",
+  "max_stop", "sl_wide",
 ];
+
+// Keep the v7 decision evidence across the Discord boundary. This is indicator
+// context only, never evidence of broker ownership or a completed exit.
+const INDICATOR_FIELDS = {
+  stock: "rs_rating rel_vol res_dist energy energy_limit overheat sb_z rs_line_high",
+  market: "bad sector htf_volume htf_trend htf_align htf_above200",
+  position: "entry avg bars trail_sl trim_n pyramid held tp1_hit tp2_hit exit_strategy",
+  exit: "weak no_trend depth_atr",
+  setup: "stage signals_n",
+};
+function transportPayload(payload = {}) {
+  const result = Object.fromEntries(PAYLOAD_FIELDS.filter(key => payload[key] !== undefined).map(key => [key, payload[key]]));
+  for (const [block, names] of Object.entries(INDICATOR_FIELDS)) {
+    const key = `indicator_${block}`, value = payload[key];
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+    const fields = names.split(" ");
+    result[key] = Object.fromEntries(fields.filter(field => value[field] !== undefined
+      && (value[field] === null || ["string", "number", "boolean"].includes(typeof value[field])))
+      .map(field => [field, value[field]]));
+  }
+  return result;
+}
 
 function checksum(value) {
   return crypto.createHash("sha256").update(value).digest("base64url").slice(0, 16);
@@ -32,7 +55,7 @@ function encodeSignalEnvelope(record) {
   const value = {
     requestId: record.requestId,
     receivedAt: record.receivedAt,
-    payload: Object.fromEntries(PAYLOAD_FIELDS.filter((key) => record.payload?.[key] !== undefined).map((key) => [key, record.payload[key]])),
+    payload: transportPayload(record.payload),
     outcome: {
       decision: record.outcome?.decision,
       signal: record.outcome?.signal,
@@ -74,4 +97,4 @@ function decodeSignalEmbed(embed) {
   return decodeSignalEnvelope(encoded);
 }
 
-module.exports = { decodeSignalEmbed, decodeSignalEnvelope, encodeSignalEnvelope, PAYLOAD_FIELDS, PREFIX, TRANSPORT_URL_PREFIX };
+module.exports = { decodeSignalEmbed, decodeSignalEnvelope, encodeSignalEnvelope, transportPayload, PAYLOAD_FIELDS, PREFIX, TRANSPORT_URL_PREFIX };

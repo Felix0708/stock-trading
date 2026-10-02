@@ -1,6 +1,7 @@
 "use strict";
 
 const { formatInstrumentLabel } = require("../research/instrument-names");
+const { truncateEmbedToDiscordLimit } = require("./us-signal-cards");
 
 const DOMESTIC_EXCHANGES = new Set(["KRX", "KOSPI", "KOSDAQ"]);
 const ORDER_STATUS = {
@@ -9,6 +10,7 @@ const ORDER_STATUS = {
   FILLED: ["✅", "체결 완료", 0x57F287],
   CANCEL_REQUESTED: ["🧹", "취소 요청", 0xFEE75C],
   CANCELLED: ["🚫", "취소", 0xED4245],
+  CLOSED: ["✅", "종료 · 현재 주문 없음 (사용자 확인)", 0x5865F2],
   REJECTED: ["🛑", "거절", 0xED4245],
 };
 
@@ -57,17 +59,24 @@ function formatOrderStatus(order) {
     : null;
   return {
     channel: "system",
-    embed: {
+    embed: truncateEmbedToDiscordLimit({
       color,
-      title: `${icon} ${order.orderStyle === "BROKER_STOP" ? "보호 STOP 매도" : display(order.side)} · ${label}`,
+      title: `${icon} ${order.orderStyle === "BROKER_STOP" ? "보호 STOP 매도" : order.orderStyle === "BROKER_TP" ? `${order.partialExitStage} 지정가 예약 매도` : display(order.side)} · ${label}`,
       description: `**${identity}**`,
       fields: [
         { name: "수량", value: `주문 ${display(order.orderQuantity)}주 · 체결 ${display(order.filledQuantity)}주 · 잔량 ${display(order.remainingQuantity)}주` },
+        ...(order.strategyId ? [{ name: "실행 전략", value: order.strategyId }] : []),
+        ...(order.strategyId === "LA-4H-SELECTIVE-1.2" && order.entryType === "PAPER_ENTRY"
+          ? [{ name: "손절 방식 · 증권사 STOP API", value: `기준 ${Number.isFinite(order.stopPrice) ? money(order.stopPrice, currency) : "미확인"}\n체결된 자동관리분에 STOP 등록 · 실제 접수·확인은 별도 보호 STOP 카드에서 확인` },
+            { name: "익절 목표 · 증권사 지정가 사전 주문", value: `1차 ${Number.isFinite(order.target1) ? money(order.target1, currency) : "미확인"} / 2차 ${Number.isFinite(order.target2) ? money(order.target2, currency) : "미확인"}\n매수 체결 후 등록 · 실제 접수·확인은 별도 TP 주문 카드 · 주문수량 제한 시 SL 유지/TP 미등록 표시 · OCO 아님` }] : []),
+        ...(["LOCAL_LIVE_STOP", "LOCAL_TAKE_PROFIT"].includes(order.source)
+          ? [{ name: "처리 근거", value: order.source === "LOCAL_TAKE_PROFIT" ? "저장 목표가 도달 · STOP 취소 확인 후 남은 관리 수량의 조건부 익절" : "저장 손절/트레일 이탈 · STOP 체결·취소 대조 후 잔량 청산" }] : []),
         ...(order.source === "LOCAL_STOP_GUARD" ? [{ name: "처리 근거", value: "모의계좌 로컬 손절 감시 · 저장 손절선 이탈 및 현재가 재확인 (TradingView 신호 아님)" }]
           : order.source === "OUTAGE_RECOVERY" ? [{ name: "처리 근거", value: "서버 장애로 전달 실패한 원신호의 운영자 복구 · 현재 보유·주문·시세 재검증 (새 신호 아님)" }] : []),
         ...(pyramidLine ? [{ name: "피라미딩", value: pyramidLine }] : []),
         ...(order.orderStrategy ? [{ name: "주문 방식", value: clip(order.orderStrategy, 1024) }] : []),
         ...(order.orderStyle === "BROKER_STOP" ? [{ name: "보호 조건", value: `발동가 ${money(order.stopPrice, currency)} · 발동 후 시장가, 체결가 보장 없음\n${order.protectionVerifiedAt ? "마지막 증권사 조회: " + order.protectionVerifiedAt : "접수 후 유형·수량·가격 확인 중"}\n장 종료 후 유지 여부는 별도 확인 대상` }] : []),
+        ...(order.orderStyle === "BROKER_TP" ? [{ name: "익절 지정가", value: `${order.partialExitStage} ${money(order.limitPrice, currency)}\n${order.protectionVerifiedAt ? "마지막 증권사 조회: " + order.protectionVerifiedAt : "접수 후 유형·수량·가격 확인 중"}` }] : []),
         ...(limitPrice ? [{ name: "매수 상한가", value: money(limitPrice, currency), inline: true }] : []),
         ...(fillPrice > 0 ? [{ name: "체결가", value: money(fillPrice, currency), inline: true }] : []),
         ...(order.reconciliationEvidence ? [{ name: "체결 증빙 복구", value: `증권사 과거 기록으로 정정 · ${order.evidenceFilledAt ? "체결시각: " + order.evidenceFilledAt : "정확한 체결시각 미제공 (복구 시각과 다름)"}` }] : []),
@@ -77,7 +86,7 @@ function formatOrderStatus(order) {
       ],
       footer: { text: brokerLabel },
       ...(order.resultAt || order.updatedAt ? { timestamp: order.resultAt || order.updatedAt } : {}),
-    },
+    }),
     text: [
       `${icon} **${brokerLabel} 주문 상태**`,
       `**종목**: ${identity} / ${display(order.side)}`,

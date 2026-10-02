@@ -41,6 +41,11 @@ const record = {
 };
 
 (async () => {
+  for (const action of ["BUY", "SELL"]) {
+    const result = await submitPaperOrder({ payload: { ticker: "INTC", action } }, {
+      environment: "live", strategy: { manualOnlySymbols: ["INTC"] } });
+    assert.equal(result.status, "BLOCKED", "last-mile guard before client access");
+  }
   const calendarBuy = { payload: { exchange: "NASDAQ", action: "BUY" }, risk: { verdict: "PAPER_ENTRY" } };
   assert.equal(usSession(new Date("2026-09-07T14:00:00Z")), "CLOSED");
   assert.equal(new Date(nextOrderCheck(calendarBuy, new Date("2026-09-07T14:00:00Z"))).toISOString(), "2026-09-08T13:30:00.000Z");
@@ -142,7 +147,7 @@ const record = {
   assert.equal(partialExitQuantity(8, 0.25), 2);
   assert.equal(partialExitQuantity(1, 0.25), 0);
   assert.equal(partialExitRatio({ outcome: { signal: { signalCode: "TAKE_PROFIT", tpLevel: 2 } } }, {}), 0.5);
-  assert.equal(partialExitStage({ outcome: { signal: { signalCode: "EXIT_PARTIAL_1" } } }), "TP1");
+  assert.equal(partialExitStage({ outcome: { signal: { signalCode: "EXIT_PARTIAL_1" } } }), "TREND_TRIM1");
   assert.equal(partialExitStage({ outcome: { signal: { signalCode: "TAKE_PROFIT", tpLevel: 2 } } }), "TP2");
   assert.equal(previewTradableQuantity({ currentHoldings: [{ code: "SE", tradableQuantity: 63 }] }, "SE"), 63);
   assert.equal(previewTradableQuantity({ currentHoldings: [{ code: "A005930", tradableQuantity: 8 }] }, "005930"), 8);
@@ -246,7 +251,7 @@ const record = {
   assert.equal(domesticAuto.market, "KRX");
   assert.equal(domesticAuto.orderStyle, "PROTECTED");
   assert.equal(domesticOrders.at(-1).orderStyle, "PROTECTED");
-  autoTracker.record({ orderNo: "entry-kr", market: "KRX", symbol: "005930", side: "BUY", entryType: "PAPER_ENTRY", timeframe: "240", status: "FILLED", filledQuantity: 8, fillPrice: 90000 });
+  autoTracker.record({ orderNo: "entry-kr", market: "KRX", symbol: "005930", side: "BUY", entryType: "PAPER_ENTRY", signalCode: "ENTRY_STANDARD", timeframe: "240", status: "FILLED", filledQuantity: 8, fillPrice: 90000 });
   const domesticPartial = await submitPaperOrder({
     payload: { ticker: "005930", exchange: "KRX", timeframe: "240", action: "SELL", type: "🔪 1차 분할청산", price: 100000, koreanName: "삼성전자", englishName: "Samsung Electronics" },
     outcome: { signal: { signalCode: "EXIT_PARTIAL_1" } },
@@ -264,7 +269,7 @@ const record = {
   });
   assert.equal(domesticPartial.orderQuantity, 2);
   assert.equal(domesticPartial.partialExitRatio, 0.25);
-  assert.equal(domesticPartial.partialExitStage, "TP1");
+  assert.equal(domesticPartial.partialExitStage, "TREND_TRIM1");
   assert.equal(domesticPartial.orderStyle, "PROTECTED");
   assert.equal(domesticPartial.marketFallbackAllowed, false);
   assert.equal(domesticPartial.koreanName, "삼성전자");

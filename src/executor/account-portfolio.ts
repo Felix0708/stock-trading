@@ -346,8 +346,6 @@ function formatTradingPerformanceMessage(brokers, updatedAt, signals = {}) {
       summaryLine("역대", performance.all),
       summaryLine("이번 달", performance.month),
       ...results,
-      `전략 비교용 ${performance.evaluation.eligible_count}건 · 제외 ${performance.evaluation.excluded_count}건 (전체 실제 손익에는 포함)`,
-      evaluationReasonText(performance.evaluation),
       ...(performance.excludedFullExits ? [`과거 원가 미확인 청산 ${performance.excludedFullExits}건 제외`] : []),
     ];
   }).join("\n");
@@ -415,6 +413,14 @@ async function syncAccountPortfolio(channel, brokers, updatedAt = new Date().toI
   const performancePayload = formatTradingPerformanceMessage(brokers, updatedAt, signals);
   const existingPerformance = [...recent.values()].find((candidate) => candidate.embeds?.some((embed) => embed.title === "자동매매 누적 성과"));
   const performanceMessage = existingPerformance ? await existingPerformance.edit(performancePayload) : await channel.send(performancePayload);
+  // Retire only this bot's old automatic comparison cards; retain all trade records.
+  const botId = channel.client?.user?.id;
+  for (const candidate of recent.values()) {
+    if (botId && candidate.author?.id === botId
+      && candidate.embeds?.some((embed) => embed.title === "자동매매 전략 비교")) {
+      await candidate.delete();
+    }
+  }
   return {
     message,
     performanceMessage,

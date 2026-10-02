@@ -47,7 +47,7 @@ function evaluateExecution(order, signal: any = {}, broker: any = {}) {
   }
   const market = String(order.market || "").toUpperCase();
   if ((order.environment || broker.environment) === "mock" && received !== null
-    && ["NASDAQ", "NYSE", "AMEX", "NYSEARCA", "ARCA", "ND", "NY", "NA"].includes(market)) {
+    && ["NASDAQ", "NYSE", "AMEX", "NYSEARCA", "ARCA", "ND", "NY", "NA", "BATS"].includes(market)) {
     const at = new Date(received), clock = usSessionClock(at);
     const day = tradingDay("US", clock.date, clock.weekday);
     if (!day.known) categories.add("DATA_INSUFFICIENT");
