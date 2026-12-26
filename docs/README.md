@@ -8,9 +8,14 @@
 |---|---|
 | [설치 안내](../README.md) | 설정·실행·선택 기능 |
 | [공개 개발 기록](CHANGELOG.md) | 개인 운영 내역을 제외한 기술 변경과 지원 한계 |
+| [코드·문서 점검](code-audit-2026-09-30.md) | 최신 정리 결과·남은 축소 후보·검증 범위 |
 | [합성 JSON](webhook.example.json) | 현재 수신 필드의 테스트 예시. 실제 시세·매매 신호가 아님 |
 | [AI 대화 기준 예시](shared-trading-context.example.md) | 개인 설정 없이 사용하는 공통 사실 확인 원칙 |
 | [계좌 실행기](account-executor.md) | 계좌별 승인·실행·복구 |
+| [선택형 일봉 RTH 전략](selective-strategy.md) | 일봉 마감 즉시 검사·애프터 실행·위험 및 보호주문 범위 |
+| [주문 대조](order-reconciliation-design.md) | 미체결·과거 이력·종료 증빙 구분 |
+| [증권사 API](broker-api-reference.md) | 공식 규격과 구현 범위 |
+| [웹훅 문제 해결](webhook-troubleshooting-guide.md) | 수신·변환·전달 점검 |
 | [운영 검증](operating-evidence.md) | 일반 검증 절차와 외부 감시 |
 | [실행 신뢰성](execution-reliability.md) | 미완료 주문·체결 복구·성과의 한계 |
 | [계좌 자산](account-equity-sync.md) | 계좌별 자산 기록 계약 |
@@ -33,11 +38,7 @@ TradingView 서버의 실제 전달 경로는 [일회성 Pine 테스트](trading
 3. 웹훅 URL을 입력하고 실시간 알림이 발생할 때 수신 기록·Discord·TradingView 알림 로그를 대조합니다.
 4. 완료 후 테스트 알림을 삭제합니다. 이 결과는 선택한 매매 지표의 조건·수익성 검증이 아닙니다.
 
-## 주문을 만드는 모의 시험
-
-[국내 모의주문 Pine 테스트](tradingview-mock-order-test.pine)는 위 연결 시험과 다르게 **모의주문을 만들 수 있습니다.** 코드에 고정된 `005930` 차트에서만 동작하며 1주·1회 시험용 잠금이 있습니다. 이는 운영자의 보유 종목이나 권장 종목이 아닙니다.
-
-시험 전 모의환경·종목·수량·가격·계좌·잠금 상태를 직접 확인하고 명시적으로 승인해야 합니다. 평소 `PAPER_ORDER_TEST_ENABLED=false`를 유지합니다. 활성화한 별도 시험이 끝나면 테스트 알림을 삭제하고 설정을 다시 비활성화합니다. 잠금 파일을 지워 무작정 반복하거나 실계좌에서 실행하지 마세요.
+신호 서버가 직접 주문하던 별도 Pine 시험은 제거했습니다. `paper_order_test=true` 신호는 연결 확인 전용이며 주문하지 않습니다. 별도 증권사 주문 시험 도구는 운영자가 명시적으로 승인하고 실행하는 경우에만 사용하며 일반 회귀 검사에는 포함하지 않습니다.
 
 ## 개인 설정과 공개 문서
 

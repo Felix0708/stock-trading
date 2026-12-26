@@ -30,7 +30,7 @@ function fixture() {
     const row = { orderNo: String(state.rows.length + 1), status: "ACCEPTED", symbol: "TEST", side: "SELL", orderQuantity: q.quantity,
       remainingQuantity: q.quantity, filledQuantity: 0, fillPrice: 0, brokerOrderType: type, brokerLimitPrice: q.price, brokerStopPrice: q.stopPrice,
       orderTime: new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Seoul", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }).format(new Date()) };
-    if (type === "00" && state.fillTargets) {
+    if (type === "00" && state.fillTargets && q.price <= state.price) {
       Object.assign(row, { status: "FILLED", filledQuantity: q.quantity, remainingQuantity: 0, fillPrice: q.price });
       state.quantity -= q.quantity;
     }
@@ -153,6 +153,94 @@ const signal = code => ({ payload, outcome: { signal: { signalCode: code, tpLeve
       channels: { order: "fake", execution: "fake", journal: "fake", system: "fake" } });
     return { ...f, broker, server, notices };
   }
+  const sharedPolicy = "2026-10-shared-stages";
+  function sharedFixture(legacy = false) {
+    const f = serverFixture(); f.state.reserveStop = false;
+    f.broker.strategy.partialExitPolicy = sharedPolicy;
+    if (!legacy) f.tracker.record({ ...f.tracker.list()[0], partialExitPolicy: sharedPolicy });
+    return f;
+  }
+  const trim = (level = 1) => ({ requestId: `trim-${level}`, receivedAt: new Date().toISOString(),
+    payload: { ...payload, price: 100, sl: 90 }, risk: { verdict: "PAPER_PARTIAL_EXIT" },
+    outcome: { signal: { signalCode: `EXIT_PARTIAL_${level}` } } });
+  const shared = sharedFixture();
+  await ensureProtection(shared.broker, shared.receipts, payload, () => true);
+  const oldTarget = shared.tracker.list().find(o => o.partialExitStage === "TP1");
+  assert.equal(oldTarget.partialExitPolicy, sharedPolicy);
+  shared.state.fillTargets = true;
+  const trimmed = await shared.server.execute(shared.broker, trim());
+  assert.equal(trimmed.status, "FILLED"); assert.equal(trimmed.partialExitStage, "TP1");
+  assert.equal(trimmed.partialExitPolicy, sharedPolicy); assert.equal(shared.state.quantity, 24);
+  const cancellations = shared.state.calls.filter(c => c.cancel).map(c => c.cancel);
+  assert.deepEqual(cancellations.slice(0, 2).sort(), ["2", "3"]);
+  assert.equal(cancellations[2], "1", "target cancellation proof precedes STOP release and trim");
+  const reloaded = new SignalReceiptStore(shared.receipts.file);
+  reloaded.migratePartialExitStages(shared.broker);
+  assert.equal(shared.tracker.list().find(o => o.requestId === trimmed.requestId).partialExitStage, "TP1", "legacy migration must not undo shared stages");
+  reloaded.reconcileTradeStage(shared.broker.id, { ...oldTarget, status: "CANCELLED", filledQuantity: 0 });
+  assert.equal(reloaded.state.partialExits[reloaded.partialExitKey("KIWOOM", "NASDAQ", "TEST", "TP1")].orderNo, trimmed.orderNo, "late old cancellation cannot erase replacement stage");
+  const callsAfterTrim = shared.state.calls.length;
+  assert.equal((await shared.server.execute(shared.broker, { ...trim(), requestId: "repeat-trim" })).status, "NO_ACTION");
+  assert.equal((await shared.server.execute(shared.broker, { ...trim(), requestId: "tp-after-trim", outcome: { signal: { signalCode: "TAKE_PROFIT", tpLevel: 1 } } })).status, "NO_ACTION");
+  assert.equal(shared.state.calls.length, callsAfterTrim);
+  shared.state.fillTargets = false;
+  await ensureProtection(shared.broker, reloaded, payload, () => true);
+  assert.equal(shared.state.calls.filter(c => c.type === "00" && c.price === 110).length, 1, "trim consumes TP1 across restart; never rearm it");
+  shared.state.fillTargets = true;
+  assert.equal((await shared.server.execute(shared.broker, trim(2))).status, "FILLED");
+  assert.equal(shared.state.quantity, 12);
+  const finalExit = { ...trim(), requestId: "final-shared", risk: { verdict: "PAPER_EXIT" }, outcome: { signal: { signalCode: "EXIT_FINAL" } } };
+  assert.equal((await shared.server.execute(shared.broker, finalExit)).status, "FILLED");
+  assert.equal(shared.state.quantity, 0, "completed partial stages never block final exit");
+
+  for (const mode of ["filled", "cancel-fill", "cancel-partial", "cancel-pending", "legacy"]) {
+    const f = sharedFixture(mode === "legacy");
+    await ensureProtection(f.broker, f.receipts, payload, () => true);
+    if (mode === "filled") {
+      Object.assign(f.state.rows[1], { status: "FILLED", filledQuantity: 8, remainingQuantity: 0, fillPrice: 110 }); f.state.quantity = 24;
+      await ensureProtection(f.broker, f.receipts, payload, () => true);
+    }
+    if (mode.startsWith("cancel-") && mode !== "cancel-pending") {
+      const cancel = f.broker.overseasClient.cancelUsOrder;
+      f.broker.overseasClient.cancelUsOrder = async q => {
+        const result = await cancel(q);
+        if (q.orderNo === "2") {
+          const filled = mode === "cancel-fill" ? 8 : 2;
+          Object.assign(f.state.rows[1], { status: filled === 8 ? "FILLED" : "CANCELLED", filledQuantity: filled, remainingQuantity: 0, fillPrice: 110 });
+          f.state.quantity -= filled;
+        }
+        return result;
+      };
+    }
+    if (mode === "cancel-pending") f.state.delayedCancel = true;
+    f.state.fillTargets = true;
+    const before = f.state.calls.length;
+    const result = await f.server.execute(f.broker, trim());
+    assert.equal(result.status, mode === "legacy" ? "FILLED" : mode === "cancel-pending" ? "DEFER_REQUIRED" : "NO_ACTION", mode);
+    if (mode === "legacy") {
+      assert.equal(result.partialExitStage, "TREND_TRIM1"); assert.equal(result.partialExitPolicy, undefined, "no retroactive policy adoption");
+    } else {
+      assert.equal(f.state.calls.slice(before).filter(c => c.type === "00").length, 0, mode);
+      assert.equal(f.state.calls.slice(before).filter(c => c.cancel === "1").length, 0, "keep STOP when target already filled or cancellation pending");
+      if (mode === "cancel-pending") {
+        const count = f.state.calls.length;
+        await f.server.execute(f.broker, trim());
+        assert.equal(f.state.calls.length, count, "no repeat cancellation or sell on uncertain target cancellation");
+      }
+    }
+  }
+  const concurrent = sharedFixture();
+  await ensureProtection(concurrent.broker, concurrent.receipts, payload, () => true);
+  concurrent.state.fillTargets = true;
+  const simultaneous = await Promise.all([concurrent.server.execute(concurrent.broker, { ...trim(), requestId: "concurrent-1" }),
+    concurrent.server.execute(concurrent.broker, { ...trim(), requestId: "concurrent-2" }),
+    concurrent.server.execute(concurrent.broker, { ...trim(), requestId: "other-symbol", payload: { ...trim().payload, ticker: "OTHER" } })]);
+  assert.equal(simultaneous[1].status, "DEFER_REQUIRED", "retain the concurrent signal for retry");
+  assert.notEqual(simultaneous[2].status, "DEFER_REQUIRED", "unrelated symbol is not locked by another exit");
+  assert.equal((await concurrent.server.execute(concurrent.broker, { ...trim(), requestId: "concurrent-2" })).status, "NO_ACTION", "retry observes the completed shared stage");
+  assert.equal(concurrent.state.calls.filter(c => c.type === "00" && c.price <= 100).length, 1, "simultaneous trim notifications submit only one sell");
+  assert.equal(concurrent.state.quantity, 24);
+  for (const id of ["1", "2", "3"]) assert.equal(concurrent.state.calls.filter(c => c.cancel === id).length, 1, "one cancellation per protected order");
   const fallback = serverFixture(), { broker: fb, server, notices } = fallback;
   await server.checkManagedStops(); await server.checkManagedStops();
   assert.equal(server.runtimeHealth().brokerQueriesHealthy, true, "capacity conflict is not a query outage");
@@ -270,6 +358,6 @@ const signal = code => ({ payload, outcome: { signal: { signalCode: code, tpLeve
   assert.throws(() => intcAdoption([{ ...holding, purchasePrice: 121 }], [entrySignal], [], now), /대조/);
   assert.throws(() => intcAdoption([{ ...holding, tradableQuantity: 31 }], [entrySignal], [], now), /수량/);
   assert.throws(() => intcAdoption([holding], [entrySignal, { ...entrySignal, receivedAt: new Date(now).toISOString(), payload: { ...entrySignal.payload, action: "SELL" } }], [], now), /매도 신호/);
-  console.log("managed target tests OK: resting SL/TP, independent trims, persistence, fill/cancel races, rejection, manual adoption preparation");
+  console.log("managed target tests OK: resting SL/TP, legacy/shared trims, persistence, fill/cancel races, concurrent signals, rejection, manual adoption preparation");
   await new Promise(resolve => setImmediate(resolve));
 })().finally(() => { global.Date = RealDate; fs.rmSync(root, { recursive: true }); }).catch(error => { console.error(error); process.exitCode = 1; });

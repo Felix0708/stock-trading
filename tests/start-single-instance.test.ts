@@ -26,12 +26,12 @@ async function assertSecondStartIsSkipped(script, lockName) {
 
 async function assertNamedExecutorIsSkipped() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "stock-trading-start-"));
-  const envFile = path.join(directory, ".env.account.leedonghun");
+  const envFile = path.join(directory, ".env.account.secondary");
   fs.writeFileSync(envFile, "\n");
   const running = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
   await new Promise((resolve) => setTimeout(resolve, 100));
   try {
-    const lock = spawnSync("/usr/bin/shlock", ["-f", path.join(directory, "stock-trading-executor-.env.account.leedonghun.lock"), "-p", String(running.pid)]);
+    const lock = spawnSync("/usr/bin/shlock", ["-f", path.join(directory, "stock-trading-executor-.env.account.secondary.lock"), "-p", String(running.pid)]);
     assert.equal(lock.status, 0, "named executor test could not acquire its fixture lock");
     const result = spawnSync("sh", ["start-executor.sh", envFile], { cwd: path.resolve(__dirname, ".."), encoding: "utf8", env: { ...process.env, TMPDIR: directory } });
     assert.equal(result.status, 0, `named executor did not skip an already-running instance: ${result.stderr}`);

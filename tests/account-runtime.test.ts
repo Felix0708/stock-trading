@@ -47,6 +47,7 @@ function fixture(ids = ["KIS"], environment = "mock", readOnly = false, entryAll
       getUsBalance: async () => ({ holdings: state.holdings }),
       getUsCash: async () => ({ usd: 100000 }),
       getUsQuote: async () => ({ currentPrice: state.price }),
+      getUsOrderBook: async () => ({ bid: state.price - 0.1, ask: state.price, currentPrice: state.price, observedAt: clock }),
       getUsOrderExecutions: async () => state.executions,
       placeUsLimitOrder: async (request) => { state.requests.push(request); if (state.unknown) throw Object.assign(new Error("lost response"), { orderStatusUnknown: true }); return { orderNo: String(state.requests.length), status: "ACCEPTED", symbol: request.symbol, side: request.side }; },
       cancelUsOrder: async () => { state.cancels++; return { status: "CANCEL_REQUESTED", cancellationOrderNo: "c1" }; },
@@ -66,6 +67,25 @@ function fixture(ids = ["KIS"], environment = "mock", readOnly = false, entryAll
 function message(r) { return { id: r.requestId, channelId: "signal", author: { id: "source", bot: true }, embeds: [{ footer: { text: encodeSignalEnvelope(r) } }] }; }
 
 (async () => {
+  const historyHealth = fixture();
+  const oldReview = { orderNo: "old-review", environment: "mock", market: "NYSE", side: "BUY", status: "ACCEPTED",
+    createdAt: "2026-09-04T17:30:00Z", reconciliationRequired: true, orderQuantity: 4, filledQuantity: 0, remainingQuantity: 4, limitPrice: 100,
+    orderCheck: { lastSuccessAt: new Date(clock).toISOString(), reasonCode: "HISTORY_ONLY_REQUIRES_REVIEW" },
+    openOrderEvidence: { capturedAt: new Date(clock).toISOString(), reasonCode: "HISTORY_ONLY_REQUIRES_REVIEW", scope: "CURRENT", matchingOrderNumbers: 0 } };
+  historyHealth.brokers[0].state.orders.push(oldReview);
+  assert.equal(historyHealth.runtime.runtimeHealth().uncertainOrders, false);
+  assert.equal(historyHealth.runtime.runtimeHealth().historicalReviewCount, 1);
+  assert.equal(historyHealth.brokers[0].tracker.pending().length, 1, "health classification never closes an order or releases reservations");
+  assert.equal(oldReview.reconciliationRequired, true);
+  historyHealth.receipts.state.attempts["KIS:new"] = { status: "UNKNOWN" };
+  assert.equal(historyHealth.runtime.runtimeHealth().uncertainOrders, true, "new unknown submission still alerts");
+  delete historyHealth.receipts.state.attempts["KIS:new"];
+  historyHealth.receipts.state.protection = { test: { status: "UNKNOWN" } };
+  assert.equal(historyHealth.runtime.runtimeHealth().uncertainOrders, true, "unknown protection still alerts");
+  delete historyHealth.receipts.state.protection["test"];
+  historyHealth.brokers[0].environment = "live";
+  assert.equal(historyHealth.runtime.runtimeHealth().uncertainOrders, true, "live reconciliation rules unchanged");
+  assert.equal(historyHealth.brokers[0].state.requests.length, 0);
   // New selective profile uses fake APIs only; existing mock policy below remains unchanged.
   const selectiveClock = clock;
   clock = Date.parse("2026-09-08T17:31:20Z");
@@ -89,23 +109,431 @@ function message(r) { return { id: r.requestId, channelId: "signal", author: { i
   const accepted = await selective.runtime.execute(sb, structuredClone(sr));
   assert.equal(accepted.status, "ACCEPTED"); assert.equal(sb.state.requests[0].quantity, 18);
   assert.equal(accepted.strategyId, selectiveId); assert.equal(accepted.target1, 115); assert.equal(accepted.target2, 125);
+  // Daily close executes immediately in after-hours, once; stale signals and
+  // unrelated 4H exits cannot revive or change it. Fake broker APIs only.
+  const beforeDaily = clock;
+  const daily = fixture(["KIWOOM"], "live"), db: any = daily.brokers[0];
+  db.strategy = { ...structuredClone(sb.strategy), id: "LA-1D-RTH-1.0", partialExitPolicy: "2026-10-shared-stages" };
+  db.protectionEnabled = true; db.state.price = 100;
+  for (const key of ["getUsCash", "getAccountEquity", "getUsOrderableCash", "getUsOrderBook"]) db.overseasClient[key] = sb.overseasClient[key];
+  clock = Date.parse("2026-09-08T20:00:01Z");
+  const dr = structuredClone(sr); dr.requestId = "daily-entry"; dr.receivedAt = new Date().toISOString();
+  Object.assign(dr.payload, { timeframe: "D", htf: "W", bar_time: Date.parse("2026-09-08T13:30Z") });
+  dr.payload.indicator_stock.ema_align = "정배열"; dr.payload.indicator_market.htf_align = "정배열";
+  await daily.runtime.processMessage(message(dr));
+  assert.equal(db.state.requests.length, 1, JSON.stringify(daily.receipts.state.signals));
+  clock += 1000;
+  const wrongDailyExit = record("4h-crash", "SELL"); wrongDailyExit.outcome.signal.signalCode = "EXIT_CRASH";
+  await daily.runtime.processMessage(message(wrongDailyExit));
+  assert.equal(daily.receipts.supersededEntry("KIWOOM", dr), false, "4H crash cannot invalidate a daily entry");
+  await daily.runtime.retryInbox();
+  assert.equal(db.state.requests.length, 1, JSON.stringify(daily.receipts.state.signals));
+  assert.equal(db.tracker.list()[0].strategyId, "LA-1D-RTH-1.0"); assert.equal(db.tracker.list()[0].timeframe, "D");
+  await daily.runtime.retryInbox(); assert.equal(db.state.requests.length, 1);
+  clock = Date.parse("2026-09-10T13:35Z"); assert.equal((await daily.runtime.execute(db, structuredClone(dr))).status, "EXPIRED");
+  const dailySell = fixture(["KIWOOM"], "live"), ds: any = dailySell.brokers[0];
+  ds.strategy = structuredClone(db.strategy); ds.state.price = 110;
+  ds.tracker.record({ ...db.tracker.list()[0], status: "FILLED", filledQuantity: 18, remainingQuantity: 0, fillPrice: 100 });
+  ds.state.holdings = [{ code: "TEST", quantity: 18, tradableQuantity: 18, purchasePrice: 100, currentPrice: 110 }];
+  clock = Date.parse("2026-09-10T20:00:01Z");
+  const dailyExit = record("daily-final", "SELL");
+  Object.assign(dailyExit.payload, { timeframe: "D", price: 110, sl: 95, bar_time: Date.parse("2026-09-10T13:30Z") });
+  await dailySell.runtime.processMessage(message(dailyExit));
+  assert.equal(ds.state.requests.length, 1, JSON.stringify(dailySell.receipts.state.signals));
+  assert.equal(ds.state.requests[0].side, "SELL"); assert.equal(ds.state.requests[0].quantity, 18);
+  const retired = fixture(["KIWOOM"], "live"), rb: any = retired.brokers[0];
+  rb.strategy = structuredClone(db.strategy); rb.protectionEnabled = true;
+  rb.tracker.record({ ...ds.tracker.list().find(o => o.side === "BUY"), managementRetired: { basis: "broker-zero-and-owner-confirmation" } });
+  let retiredQuoteCalls = 0;
+  rb.overseasClient.getUsQuote = async () => { retiredQuoteCalls++; throw Error("retired symbol should not be monitored"); };
+  await retired.runtime.checkManagedStops();
+  assert.equal(retiredQuoteCalls, 0, "retired manual cycle cannot keep producing price/protection warnings");
+  assert.equal(rb.state.requests.length, 0);
+  clock = beforeDaily;
+  // Explicit opt-in mock DAILY uses the same decisions and independent budgets,
+  // but a close signal waits for the next regular session. Old 4H positions survive.
+  {
+    clock = Date.parse("2026-09-08T20:00:01Z");
+    const paper = fixture(["KIWOOM", "KIS"], "mock");
+    for (const b of paper.brokers as any[]) {
+      b.strategy = { ...structuredClone(db.strategy), environment: "mock" }; b.state.price = 100;
+      for (const key of ["getUsCash", "getAccountEquity", "getUsOrderableCash"]) b.overseasClient[key] = sb.overseasClient[key];
+      b.overseasClient.getUsOrderBook = async () => ({ bid: b.state.price - 0.1, ask: b.state.price, currentPrice: b.state.price, observedAt: clock });
+    }
+    const pd = structuredClone(dr); pd.requestId = "mock-daily";
+    await paper.runtime.processMessage(message(pd));
+    assert.deepEqual(paper.brokers.map(b => b.state.requests.length), [0, 0], "no after-hours mock orders");
+    clock = Date.parse("2026-09-09T13:31Z");
+    await paper.runtime.retryDeferred(); await paper.runtime.retryInbox();
+    assert.deepEqual(paper.brokers.map(b => b.state.requests.length), [1, 1], JSON.stringify(paper.receipts.state.signals));
+    assert.deepEqual(paper.brokers.map(b => b.state.requests[0].quantity), [18, 18], "same policy sizing, independent mock capital");
+    assert.equal(paper.receipts.state.selective, undefined, "live state untouched");
+    assert.notEqual(paper.receipts.state.mockDaily.KIWOOM, paper.receipts.state.mockDaily.KIS);
+    for (const b of paper.brokers as any[]) {
+      b.tracker.record({ ...b.state.orders[0], status: "FILLED", filledQuantity: 18, remainingQuantity: 0, fillPrice: 100 });
+      b.state.holdings = [{ code: "TEST", quantity: 18, tradableQuantity: 18, purchasePrice: 100, currentPrice: 110 }]; b.state.price = 110;
+    }
+    clock = Date.parse("2026-09-09T20:00:01Z");
+    const pe = record("mock-daily-exit", "SELL");
+    Object.assign(pe.payload, { timeframe: "D", bar_time: Date.parse("2026-09-09T13:30Z"), sl: 95 });
+    await paper.runtime.processMessage(message(pe));
+    clock = Date.parse("2026-09-10T13:31Z");
+    await paper.runtime.retryDeferred(); await paper.runtime.retryInbox();
+    assert.deepEqual(paper.brokers.map(b => b.state.requests.length), [2, 2], "closing daily SELL must survive to next mock session");
+    assert(paper.brokers.every(b => b.state.requests[1].side === "SELL"));
+    const targets = fixture(["KIWOOM", "KIS"], "mock");
+    targets.receipts.setBuysPaused(true);
+    for (const b of targets.brokers as any[]) {
+      b.strategy = { ...structuredClone(db.strategy), environment: "mock" }; b.state.price = 116;
+      b.tracker.record({ ...paper.brokers[0].state.orders.find(o => o.side === "BUY"), status: "FILLED", filledQuantity: 18, remainingQuantity: 0, fillPrice: 100 });
+      b.state.holdings = [{ code: "TEST", quantity: 18, tradableQuantity: 18, purchasePrice: 100, currentPrice: 116 }];
+      b.overseasClient.getUsOrderBook = async () => ({ bid: 115.9, ask: 116, currentPrice: 116, observedAt: clock, source: "KIS:NAS" });
+    }
+    await targets.runtime.checkManagedStops();
+    assert.deepEqual(targets.brokers.map(b => b.state.requests.map(r => [r.side, r.quantity])), [[["SELL", 4]], [["SELL", 4]]], JSON.stringify({ signals: targets.receipts.state.signals, orders: targets.brokers.map(b => b.state.orders) }));
+    const legacy = fixture(["KIWOOM"], "mock"), lb: any = legacy.brokers[0];
+    lb.strategy = { ...structuredClone(db.strategy), environment: "mock" };
+    lb.state.price = 94;
+    lb.tracker.record({ requestId: "old-4h", orderNo: "old-4h", environment: "mock", symbol: "TEST", market: "NASDAQ", timeframe: "240",
+      side: "BUY", entryType: "PAPER_ENTRY", signalCode: "ENTRY_STANDARD", status: "FILLED", filledQuantity: 10, remainingQuantity: 0, fillPrice: 100, stopPrice: 95 });
+    lb.state.holdings = [{ code: "TEST", quantity: 10, tradableQuantity: 10, purchasePrice: 100, currentPrice: 94 }];
+    await legacy.runtime.checkManagedStops();
+    assert.equal(lb.state.requests.length, 1, "legacy mock stop still exits after daily migration");
+    assert.equal(lb.state.orders.find(o => o.orderNo === "old-4h").strategyId, undefined, "legacy holdings not relabeled");
+    const oldBuy = record("reject-4h");
+    assert.equal((await legacy.runtime.execute(lb, oldBuy)).status, "SKIPPED_TIMEFRAME");
+    clock = beforeDaily;
+  }
+  // Daily candidates survive after-hours price rejection; session changes do not
+  // renew expiry, bypass SL invalidation, or duplicate a submitted order.
+  {
+  function dailyFixture() {
+    const f = fixture(["KIWOOM"], "live"), b: any = f.brokers[0];
+    b.strategy = structuredClone(db.strategy); b.protectionEnabled = true; b.state.price = 100;
+    for (const key of ["getUsCash", "getAccountEquity", "getUsOrderableCash"]) b.overseasClient[key] = sb.overseasClient[key];
+    b.overseasClient.getUsOrderBook = async () => ({ bid: b.state.price - 0.1, ask: b.state.price, currentPrice: b.state.price, observedAt: clock });
+    return f;
+  }
+  // A filled after-hours entry without a native STOP no longer vetoes unrelated BUYs.
+  function coverageFixture() {
+    const f = dailyFixture(), b: any = f.brokers[0];
+    f.receipts.state.selective = { initialBudgetKrw: 10000000 };
+    b.tracker.record({ ...db.tracker.list()[0], orderNo: "held", status: "FILLED", filledQuantity: 18, remainingQuantity: 0, fillPrice: 100 });
+    b.state.holdings = [{ code: "TEST", quantity: 18, tradableQuantity: 18, purchasePrice: 100, currentPrice: 100 }];
+    return f;
+  }
+  clock = Date.parse("2026-09-08T20:00:02Z");
+  const nextDaily = structuredClone(dr); nextDaily.requestId = "daily-next"; nextDaily.payload.ticker = "NEXT";
+  const covered = coverageFixture(), coveredBroker: any = covered.brokers[0];
+  const coveredResult = await covered.runtime.execute(coveredBroker, structuredClone(nextDaily));
+  assert.equal(coveredResult.status, "ACCEPTED", JSON.stringify(coveredResult));
+  assert.equal(coveredBroker.state.requests[0].symbol, "NEXT");
+  assert.equal(coveredBroker.tracker.list().find(o => o.orderNo === "held").confirmedTrailStop, undefined, "server evidence is not a fabricated native STOP");
+  for (const failure of ["stale", "missing", "balance", "breach", "unknown"]) {
+    const f = coverageFixture(), b: any = f.brokers[0];
+    if (failure === "balance") b.state.holdings[0].quantity = 17;
+    if (failure === "unknown") f.receipts.state.protection = { "KIWOOM:live:NASDAQ:TEST": { requestId: "unknown-stop", status: "UNKNOWN" } };
+    const original = b.overseasClient.getUsOrderBook;
+    b.overseasClient.getUsOrderBook = async request => {
+      if (request.symbol !== "TEST") return original(request);
+      assert.equal(request.exchange, "ND", "actual Kiwoom exchange code");
+      if (failure === "missing") throw Error("owner quote unavailable");
+      return { bid: failure === "breach" ? 94 : 99.9, ask: 100, currentPrice: 100, observedAt: clock - (failure === "stale" ? 60000 : 0) };
+    };
+    b.stopQuoteSource = async () => ({ bid: 99.9, ask: 100, currentPrice: 100, observedAt: clock });
+    const result = await f.runtime.execute(b, structuredClone(nextDaily));
+    assert.equal(result.status, "DEFER_REQUIRED", failure);
+    assert.equal(b.state.requests.length, 0, failure);
+    if (failure === "breach") assert(b.tracker.list()[0].localStopBreach, "latch stop breach before any new BUY");
+  }
+  const pyramid = coverageFixture(), pb: any = pyramid.brokers[0]; pb.state.price = 99;
+  pb.state.holdings[0].currentPrice = 99;
+  const pa = structuredClone(dr); pa.requestId = "daily-server-add";
+  Object.assign(pa.payload, { price: 99, sl: 97, indicator_position: { held: true, bars: 0, trail_sl: 97 } });
+  pa.risk.verdict = "PAPER_ADD"; pa.outcome.signal.signalCode = "ADD_PYRAMID";
+  await pyramid.runtime.processMessage(message(pa));
+  assert.equal(pb.state.requests.length, 1, JSON.stringify(pyramid.receipts.state.signals));
+  assert.equal(pb.state.requests[0].quantity, 9, "losing pyramid uses raised durable server SL and original 50% cap");
+  assert.equal(pb.tracker.list().find(o => o.orderNo === "held").requestedTrailStop, 97);
+  const noRaise = coverageFixture(), nrb: any = noRaise.brokers[0];
+  assert.equal((await noRaise.runtime.execute(nrb, structuredClone(pa))).status, "DEFER_REQUIRED", "unpersisted raised signal SL cannot count as protection");
+  assert.equal(nrb.state.requests.length, 0);
+  const queuedCoverage = coverageFixture(), qcb: any = queuedCoverage.brokers[0];
+  qcb.overseasClient.placeUsLimitOrder = async request => { clock += 60000; request.canSubmit(); throw Error("expired coverage must stop before HTTP"); };
+  await assert.rejects(queuedCoverage.runtime.execute(qcb, structuredClone(nextDaily)), /보호 확인 만료/);
+  assert.equal(qcb.state.requests.length, 0);
+  clock = Date.parse("2026-09-08T20:00:01Z");
+  const carry = dailyFixture(), cb: any = carry.brokers[0]; cb.state.price = 102;
+  await carry.runtime.processMessage(message(dr));
+  assert.equal(cb.state.requests.length, 0);
+  clock = Date.parse("2026-09-09T01:00Z"); await carry.runtime.retryInbox();
+  assert.equal(cb.state.requests.length, 0, "no overnight BUY");
+  assert.equal(carry.receipts.listDeferred()[0].expiresAt, Date.parse("2026-09-09T20:00Z"));
+  cb.state.price = 100; clock = Date.parse("2026-09-09T13:31Z");
+  await carry.runtime.retryDeferred(); await carry.runtime.retryInbox();
+  assert.equal(cb.state.requests.length, 1, JSON.stringify(carry.receipts.state.signals));
+  await carry.runtime.retryDeferred(); await carry.runtime.retryInbox();
+  assert.equal(cb.state.requests.length, 1, "carryover executes once");
+  clock = Date.parse("2026-09-08T20:00:01Z");
+  const invalid = dailyFixture(), ib: any = invalid.brokers[0]; ib.state.price = 102;
+  await invalid.runtime.processMessage(message(dr));
+  clock += 60000; ib.state.price = 94; await invalid.runtime.retryInbox();
+  clock += 60000; ib.state.price = 100; await invalid.runtime.retryInbox(); await invalid.runtime.retryDeferred();
+  assert.equal(ib.state.requests.length, 0, "SL-breached candidate never revives on rebound");
+  // If the price moves between sizing and the final pre-submit quote, recalculate
+  // later rather than permanently discarding the candidate or submitting twice.
+  clock = Date.parse("2026-09-08T20:00:01Z");
+  const changed = dailyFixture(), chb: any = changed.brokers[0]; let books = 0;
+  chb.overseasClient.getUsOrderBook = async () => {
+    const price = ++books === 2 ? 100.1 : 100;
+    return { bid: price - 0.1, ask: price, currentPrice: price, observedAt: clock };
+  };
+  await changed.runtime.processMessage(message(dr)); assert.equal(chb.state.requests.length, 0);
+  clock += 60000; await changed.runtime.retryInbox();
+  assert.equal(chb.state.requests.length, 1, JSON.stringify(changed.receipts.state.signals));
+  // Fresh overnight SL observation persists but cannot place an overnight order.
+  // At the next supported session the latched exit remains valid after rebound.
+  const night = dailyFixture(), nb: any = night.brokers[0]; nb.protectionEnabled = false;
+  nb.tracker.record({ ...db.tracker.list()[0], status: "FILLED", filledQuantity: 18, remainingQuantity: 0, fillPrice: 100 });
+  nb.state.holdings = [{ code: "TEST", quantity: 18, tradableQuantity: 18, purchasePrice: 100, currentPrice: 94 }];
+  clock = Date.parse("2026-09-09T01:00Z"); nb.state.price = 94;
+  await night.runtime.checkManagedStops();
+  assert(nb.tracker.list()[0].localStopBreach, "persist observed stop breach");
+  assert.equal(nb.state.requests.length, 0, "unverified overnight execution stays disabled");
+  assert.equal(night.receipts.listDeferred().length, 1);
+  nb.state.price = 98; clock = Date.parse("2026-09-09T08:01Z");
+  await night.runtime.retryDeferred();
+  assert.equal(nb.state.requests.length, 1, JSON.stringify(night.receipts.state.signals));
+  assert.equal(nb.state.requests[0].side, "SELL"); assert.equal(nb.state.requests[0].quantity, 18);
+  await night.runtime.checkManagedStops(); assert.equal(nb.state.requests.length, 1, "pending stop is not duplicated");
+  const staleNight = dailyFixture(), snb: any = staleNight.brokers[0]; snb.protectionEnabled = false;
+  snb.tracker.record({ ...db.tracker.list()[0], status: "FILLED", filledQuantity: 18, remainingQuantity: 0, fillPrice: 100 });
+  clock = Date.parse("2026-09-09T01:00Z");
+  snb.overseasClient.getUsOrderBook = async () => ({ bid: 94, ask: 94.1, currentPrice: 94, observedAt: clock - 60000 });
+  await staleNight.runtime.checkManagedStops();
+  assert.equal(snb.tracker.list()[0].localStopBreach, undefined, "stale overnight quote is not breach evidence");
+  assert.equal(staleNight.receipts.listDeferred().length, 0); assert.equal(snb.state.requests.length, 0);
+  const enabledNight = dailyFixture(), enb: any = enabledNight.brokers[0];
+  enb.protectionEnabled = false; enb.overnightSellEnabled = true;
+  enb.tracker.record({ ...db.tracker.list()[0], status: "FILLED", filledQuantity: 18, remainingQuantity: 0, fillPrice: 100 });
+  enb.state.holdings = [{ code: "TEST", quantity: 18, tradableQuantity: 18, purchasePrice: 100, currentPrice: 94 }];
+  enb.state.price = 94;
+  await enabledNight.runtime.checkManagedStops();
+  assert.equal(enb.state.requests.length, 1, "explicitly enabled overnight stop submits through the owning broker");
+  assert.equal(enb.state.requests[0].side, "SELL"); assert.equal(enb.state.requests[0].quantity, 18);
+  assert.equal(enb.state.requests[0].price, 93.9, "fresh owner bid, not old signal/stop price");
+  await enabledNight.runtime.checkManagedStops();
+  assert.equal(enb.state.requests.length, 1, "pending night stop cannot duplicate");
+  const fallbackNight = dailyFixture(), fnb: any = fallbackNight.brokers[0]; fnb.protectionEnabled = false;
+  fnb.tracker.record({ ...db.tracker.list()[0], status: "FILLED", filledQuantity: 18, remainingQuantity: 0, fillPrice: 100 });
+  fnb.overseasClient.getUsOrderBook = async () => { throw Error("primary unavailable"); };
+  fnb.stopQuoteSource = async () => ({ bid: 94, ask: 95, currentPrice: 94, observedAt: clock, source: "KIS:BAQ" });
+  await fallbackNight.runtime.checkManagedStops();
+  assert.equal(fnb.tracker.list()[0].localStopBreach.source, "KIS:BAQ");
+  assert.equal(fallbackNight.receipts.listDeferred().length, 1);
+  assert.equal(fnb.state.requests.length, 0, "fallback is detection, not permission to send through another account");
+  const emptyNight = dailyFixture(), emptyBroker: any = emptyNight.brokers[0];
+  emptyBroker.tracker.record({ ...db.tracker.list()[0], status: "CANCELLED", filledQuantity: 0, remainingQuantity: 0 });
+  let emptyQuoteCalls = 0;
+  emptyBroker.overseasClient.getUsOrderBook = async () => { emptyQuoteCalls++; throw Error("no owned shares"); };
+  await emptyNight.runtime.checkManagedStops();
+  assert.equal(emptyQuoteCalls, 0, "closed/unfilled entry must not create recurring quote failures");
+  // A queued exit belonging to an old cycle cannot cancel protection or sell a replacement cycle.
+  const obsolete = { ...record("obsolete-stop", "SELL"), source: "LOCAL_LIVE_STOP", positionEntryRequestId: "different-cycle" };
+  obsolete.payload.timeframe = "D";
+  clock = Date.parse("2026-09-09T08:01Z");
+  assert.equal((await staleNight.runtime.execute(snb, obsolete)).status, "NO_ACTION");
+  assert.equal(snb.state.requests.length, 0); assert.equal(snb.state.cancels, 0);
+  clock = Date.parse("2026-09-08T20:00:01Z");
+  const superseded = dailyFixture(), sub: any = superseded.brokers[0]; sub.state.price = 102;
+  await superseded.runtime.processMessage(message(dr));
+  clock += 1000;
+  const cancelDaily = record("daily-cancels-candidate", "SELL"); cancelDaily.payload.timeframe = "D";
+  await superseded.runtime.processMessage(message(cancelDaily));
+  clock += 60000; sub.state.price = 100; await superseded.runtime.retryInbox();
+  assert.equal(sub.state.requests.length, 0, "later daily exit cancels waiting entry");
+  const weekendReceipts = new SignalReceiptStore(null, true);
+  const weekend = structuredClone(dr); weekend.strategyId = db.strategy.id;
+  weekend.executionDeadline = Date.parse("2026-11-02T21:00Z");
+  const queuedWeekend = weekendReceipts.putDeferred("KIWOOM", weekend, 86400000, { now: Date.parse("2026-10-30T23:00Z") });
+  assert.equal(queuedWeekend.expiresAt, weekend.executionDeadline, "calendar deadline is not truncated by generic 24-hour queue TTL");
+  clock = Date.parse("2026-09-08T20:00:01Z");
+  const aggressive = dailyFixture(), agb: any = aggressive.brokers[0];
+  const ar = structuredClone(dr); ar.requestId = "daily-aggressive"; ar.outcome.signal.signalCode = "ENTRY_AGGRESSIVE";
+  ar.payload.conviction = "C"; ar.payload.tp1 = 101; ar.payload.htf_trend = "BEAR";
+  ar.payload.indicator_stock.ema_align = "역배열"; ar.payload.indicator_stock.overheat = true;
+  ar.payload.indicator_market.bad = true;
+  await aggressive.runtime.processMessage(message(ar));
+  assert.equal(agb.state.requests.length, 1, JSON.stringify(aggressive.receipts.state.signals));
+  assert.equal(agb.state.requests[0].quantity, 4);
+  const observation = dailyFixture(), ob: any = observation.brokers[0];
+  for (const code of ["PULLBACK_TIMING", "PEG_PULLBACK", "PEG_REBREAK", "SETUP_FORMING", "OVERHEAT_WARNING", "MOMENTUM_BUY", "MOMENTUM_SELL"]) {
+    const info = structuredClone(dr); info.requestId = `daily-observation-${code}`; info.outcome.signal.signalCode = code;
+    if (!code.startsWith("MOMENTUM_")) { info.outcome.decision = "INFO_ONLY"; info.risk.verdict = "NO_ACTION"; }
+    await observation.runtime.processMessage(message(info));
+    assert.match(observation.receipts.state.signals[info.requestId].progress.KIWOOM.reason, /정보 반영|별도 전략/);
+  }
+  assert.equal(ob.state.requests.length, 0, "observations and separate strategies never become trend orders");
+  const momentumPair = fixture(["KIWOOM", "KIS"], "mock");
+  for (const broker of momentumPair.brokers as any[]) broker.strategy = { ...structuredClone(db.strategy), environment: "mock" };
+  for (const code of ["MOMENTUM_BUY", "MOMENTUM_SELL"]) {
+    const info = structuredClone(dr); info.requestId = `paired-${code}`; info.outcome.signal.signalCode = code;
+    await momentumPair.runtime.processMessage(message(info));
+    await momentumPair.runtime.refreshLifecycleCards();
+    await momentumPair.runtime.processMessage(message(info));
+    await momentumPair.runtime.retryInbox();
+    await momentumPair.runtime.refreshLifecycleCards();
+    const saved = momentumPair.receipts.state.signals[info.requestId];
+    assert.deepEqual(Object.keys(saved.progress).sort(), ["KIS", "KIWOOM"]);
+    assert(Object.values(saved.progress).every((p: any) => p.status === "NO_ACTION" && /모멘텀 별도 전략/.test(p.reason)));
+    const card = momentumPair.messages.get(saved.messageId);
+    assert(card.embeds[0].fields.every(field => /모멘텀 별도 전략/.test(field.value)));
+  }
+  assert.equal(momentumPair.sent.filter(m => m.embeds?.[0]?.title === "신호별 주문 진행").length, 2, "one card per signal, not one per broker or replay");
+  assert.equal(momentumPair.sent.filter(m => /모멘텀 별도 전략/.test(m.content || "")).length, 0, "no redundant standalone notice");
+  assert(momentumPair.brokers.every(b => b.state.requests.length === 0), "review does not enable momentum orders");
+  const lifecycle = dailyFixture(), lb: any = lifecycle.brokers[0]; lb.protectionEnabled = false;
+  lb.tracker.record({ ...db.tracker.list()[0], status: "FILLED", filledQuantity: 18, remainingQuantity: 0, fillPrice: 100 });
+  lb.state.holdings = [{ code: "TEST", quantity: 18, tradableQuantity: 18, purchasePrice: 100, currentPrice: 100 }];
+  const invalidating = structuredClone(dr); invalidating.requestId = "daily-invalidating";
+  invalidating.payload.action = "SELL"; invalidating.outcome = { decision: "WAIT_FOR_CONFIRMATION", signal: { signalCode: "ENTRY_INVALIDATED" } };
+  invalidating.risk.verdict = "WAIT";
+  await lifecycle.runtime.processMessage(message(invalidating));
+  assert.equal(lb.state.requests.length, 0, "invalidation is a buffer, not immediate liquidation");
+  assert.equal(lifecycle.receipts.listInvalidations()[0].expiresAt, Date.parse("2026-09-08T20:30Z"));
+  const confirmed = structuredClone(invalidating); confirmed.requestId = "daily-confirmed"; confirmed.payload.action = "CHECK";
+  confirmed.outcome = { decision: "KEEP_IF_FILLED", signal: { signalCode: "ENTRY_CONFIRMED" } }; confirmed.risk.verdict = "KEEP";
+  await lifecycle.runtime.processMessage(message(confirmed));
+  assert.equal(lifecycle.receipts.listInvalidations().length, 0);
+  const warning = structuredClone(invalidating); warning.requestId = "daily-momentum-ended";
+  warning.outcome = { decision: "REVIEW_PARTIAL_EXIT", signal: { signalCode: "MOMENTUM_UP_ENDED" } }; warning.risk.verdict = "REVIEW_PARTIAL_EXIT";
+  lb.state.holdings[0].quantity = 180; lb.state.holdings[0].tradableQuantity = 180; lb.state.holdings[0].profitRate = 1; // Includes additional manual shares, still only 18 managed.
+  await lifecycle.runtime.processMessage(message(warning));
+  assert(lifecycle.sent.some(m => m.embeds?.some(e => e.title?.includes("상승 모멘텀 종료 검토"))), "partial-exit review is not silently dropped");
+  assert(lifecycle.sent.some(m => m.embeds?.some(e => e.title?.includes("상승 모멘텀 종료 검토") && !e.description.includes("보유 없음"))), "momentum weakening review can describe trend holdings without trading a separate momentum strategy");
+  const reviewCard = lifecycle.sent.flatMap(m => m.embeds || []).find(e => e.title?.includes("상승 모멘텀 종료 검토"));
+  const reviewedQuantity = reviewCard.description.match(/일봉 반영 제안\*\*: [^\n]*· (\d+)주/);
+  assert(reviewedQuantity && Number(reviewedQuantity[1]) <= 9, "review sizing excludes manual shares");
+  lb.state.holdings[0].quantity = 18; lb.state.holdings[0].tradableQuantity = 18;
+  assert.equal(lb.state.requests.length, 0);
+  const expired = structuredClone(invalidating); expired.requestId = "daily-confirmed-cancel"; expired.payload.action = "CHECK";
+  expired.outcome = { decision: "EXIT_IF_FILLED", signal: { signalCode: "ENTRY_EXPIRED" } }; expired.risk.verdict = "PAPER_EXIT";
+  const wrongBarExpired = structuredClone(expired); wrongBarExpired.requestId = "daily-other-bar-cancel";
+  wrongBarExpired.payload.bar_time -= 86400000;
+  await lifecycle.runtime.processMessage(message(wrongBarExpired));
+  assert.equal(lb.state.requests.length, 0, "another entry bar cannot liquidate the current cycle");
+  assert.match(lifecycle.receipts.state.signals[wrongBarExpired.requestId].progress.KIWOOM.reason, /다른 진입 봉/);
+  await lifecycle.runtime.processMessage(message(expired));
+  assert.equal(lb.state.requests.length, 1, JSON.stringify(lifecycle.receipts.state.signals));
+  assert.equal(lb.state.requests[0].side, "SELL"); assert.equal(lb.state.requests[0].quantity, 18);
+  const buffer = dailyFixture(), bfb: any = buffer.brokers[0]; bfb.protectionEnabled = false;
+  bfb.tracker.record({ ...db.tracker.list()[0], status: "FILLED", filledQuantity: 18, remainingQuantity: 0, fillPrice: 100 });
+  bfb.state.holdings = [{ code: "TEST", quantity: 18, tradableQuantity: 18, purchasePrice: 100, currentPrice: 100 }];
+  await buffer.runtime.processMessage(message(invalidating));
+  clock = Date.parse("2026-09-08T20:31Z");
+  await buffer.runtime.checkInvalidations();
+  assert.equal(bfb.state.requests.length, 1, "buffer expiry produces a fresh exit, not an expired signal replay");
+  assert.equal(bfb.state.requests[0].side, "SELL");
+  }
+  clock = beforeDaily;
+  // Sector metadata/exposure on either the candidate or manual holdings is not a trade gate.
+  const noSector = fixture(["KIWOOM"], "live"), ns: any = noSector.brokers[0];
+  ns.strategy = structuredClone(sb.strategy); ns.protectionEnabled = true; ns.state.price = 100;
+  ns.strategy.partialExitPolicy = "2026-10-shared-stages";
+  ns.strategy.instruments.TEST = { kind: "STOCK", source: "https://example.test", verifiedAt: "2020-01-01", sectorUnverified: true };
+  ns.state.holdings = [{ code: "MANUAL", quantity: 100, tradableQuantity: 100, currentPrice: 100, evaluationAmount: 10000, purchaseAmount: 10000 }];
+  for (const key of ["getUsCash", "getUsOrderableCash", "getUsOrderBook"]) ns.overseasClient[key] = sb.overseasClient[key];
+  ns.overseasClient.getAccountEquity = async () => { throw Error("sector equity must not be queried"); };
+  const sectorFree = await noSector.runtime.execute(ns, structuredClone(sr));
+  assert.equal(sectorFree.status, "ACCEPTED"); assert.equal(ns.state.requests[0].quantity, 18);
+  assert.equal(sectorFree.partialExitPolicy, "2026-10-shared-stages", "new entry persists its policy for future restarts/exits");
+  assert(!ns.tracker.list().some(o => o.symbol === "MANUAL"), "manual holding is never adopted");
+  // A newly hand-bought symbol without a managed ledger cannot be bought/added/sold by signals.
+  for (const [action, verdict, code] of [["BUY", "PAPER_ENTRY", "ENTRY_STANDARD"], ["BUY", "PAPER_ADD", "ADD_PYRAMID"],
+    ["SELL", "PAPER_EXIT", "EXIT_FINAL"], ["SELL", "PAPER_PARTIAL_EXIT", "TAKE_PROFIT"]]) {
+    const f = fixture(["KIWOOM"], "live"), b: any = f.brokers[0];
+    b.strategy = structuredClone(sb.strategy); b.protectionEnabled = true; b.state.price = 100;
+    b.state.holdings = [{ code: "TEST", quantity: 10, tradableQuantity: 10, currentPrice: 100, evaluationAmount: 1000, purchaseAmount: 900 }];
+    for (const key of ["getUsCash", "getUsOrderableCash", "getUsOrderBook"]) b.overseasClient[key] = sb.overseasClient[key];
+    const r = structuredClone(sr); r.requestId = `unmanaged-${verdict}`; r.payload.action = action; r.risk.verdict = verdict; r.outcome.signal.signalCode = code;
+    const result = await f.runtime.execute(b, r);
+    assert.notEqual(result?.status, "ACCEPTED", verdict);
+    assert.equal(b.state.requests.length, 0, verdict); assert.equal(b.state.cancels, 0, verdict);
+    assert.equal(b.tracker.list().length, 0, "signals must not create an adoption record");
+  }
+  // ETFs use the same quote/cash/strategy/order path; classification never bypasses a safety gate.
+  for (const kind of ["normal", "leveraged", "inverse", "unknown", "stale"]) {
+    const f = fixture(["KIWOOM"], "live"), b: any = f.brokers[0];
+    b.strategy = structuredClone(sb.strategy); b.protectionEnabled = true; b.state.price = 100;
+    b.strategy.instruments.TEST = { ...b.strategy.instruments.TEST, kind: "ETF", leveraged: kind === "leveraged", inverse: kind === "inverse" };
+    if (kind === "unknown") delete b.strategy.instruments.TEST.leveraged;
+    if (kind === "stale") b.strategy.instruments.TEST.verifiedAt = "2020-01-01";
+    for (const key of ["getUsCash", "getAccountEquity", "getUsOrderableCash", "getUsOrderBook"]) b.overseasClient[key] = sb.overseasClient[key];
+    const r = structuredClone(sr); r.requestId = `etf-${kind}`;
+    const result = await f.runtime.execute(b, r);
+    assert.equal(result.status, kind === "normal" ? "ACCEPTED" : "BLOCKED");
+    assert.equal(b.state.requests.length, kind === "normal" ? 1 : 0);
+    if (kind === "normal") {
+      assert.equal(b.state.requests[0].quantity, 18); assert.equal(result.stopPrice, 95);
+      assert.equal(result.target1, 115); assert.equal(result.target2, 125);
+      await f.runtime.execute(b, r); assert.equal(b.state.requests.length, 1);
+    }
+  }
+  // Known signal rejection must not be hidden behind a failing account/quote lookup.
+  for (const [field, value, reason] of [["rs_rating", 65, "RS 65 · 기준 80 이상"], ["rel_vol", 0.6, "상대 거래량 0.6배 · 기준 1배 이상"]]) {
+    const f = fixture(["KIWOOM"], "live"), b: any = f.brokers[0];
+    b.strategy = sb.strategy; b.protectionEnabled = true;
+    let reads = 0;
+    for (const key of Object.keys(b.overseasClient)) b.overseasClient[key] = async () => { reads++; throw Error("must not query"); };
+    const r = structuredClone(sr); r.requestId = `early-${field}`; r.payload.indicator_stock[field] = value;
+    assert.deepEqual(await f.runtime.execute(b, r), { status: "BLOCKED", reason });
+    assert.equal(reads, 0); assert.equal(b.state.requests.length, 0);
+  }
+  // Price-dependent gates stay AFTER repricing: a cheaper valid entry can improve RR.
+  const cheaper = fixture(["KIWOOM"], "live"), cb: any = cheaper.brokers[0];
+  cb.strategy = sb.strategy; cb.protectionEnabled = true; cb.state.price = 98.1;
+  for (const key of ["getUsCash", "getAccountEquity", "getUsOrderableCash"]) cb.overseasClient[key] = sb.overseasClient[key];
+  cb.overseasClient.getUsOrderBook = async () => ({ bid: 98, ask: 98.1, currentPrice: 98.1, observedAt: clock });
+  const improved = structuredClone(sr); improved.requestId = "improved-rr"; improved.payload.tp1 = 109;
+  assert.match(require("../src/trading/selective-strategy").selectiveSignalReason(improved, cb.strategy), /손익비 2 미만/);
+  assert.equal((await cheaper.runtime.execute(cb, improved)).status, "ACCEPTED");
+  assert.equal(cb.state.requests.length, 1);
+  for (const failedQuery of ["getUsOrderBook", "getUsOrderableCash"]) {
+    const f = fixture(["KIWOOM"], "live"), b: any = f.brokers[0];
+    b.strategy = sb.strategy; b.protectionEnabled = true; b.state.price = 100;
+    for (const key of ["getUsCash", "getAccountEquity", "getUsOrderableCash", "getUsOrderBook"]) b.overseasClient[key] = sb.overseasClient[key];
+    const healthy = b.overseasClient[failedQuery];
+    b.overseasClient[failedQuery] = async () => { throw Error("synthetic read timeout"); };
+    const r = structuredClone(sr); r.requestId = `query-${failedQuery}`;
+    const result = await f.runtime.executeOrDefer(b, r);
+    assert.equal(result.status, "DEFER_REQUIRED"); assert.equal(result.reasonCode, "ACCOUNT_QUERY_FAILED");
+    assert.equal(b.state.requests.length, 0);
+    const waiting = f.receipts.listDeferred()[0];
+    assert.equal(waiting.expiresAt, Date.parse("2026-09-08T17:35Z"), "never extend the 4H deadline");
+    b.overseasClient[failedQuery] = healthy;
+    assert.equal((await f.runtime.executeOrDefer(b, r, { retry: true })).status, "ACCEPTED");
+    assert.equal(b.state.requests.length, 1);
+  }
   // Confirmed manual orders coexist with live strategy; fake API only, no real orders.
-  for (const scenario of ["coexist", "changed", "cash-drop", "unknown"]) {
+  for (const scenario of ["coexist", "changed", "cash-drop", "unknown", "cash-query-failed"]) {
     const f = fixture(["KIWOOM"], "live"), b: any = f.brokers[0];
     const manual = { owner: "MANUAL", date: "20260908", exchange: "NY", orderNo: "800", symbol: "OTHER", side: "BUY", orderQuantity: 10, limitPrice: 20 };
-    b.strategy = { ...sb.strategy, manualOrders: [manual], instruments: { ...sb.strategy.instruments,
-      OTHER: { kind: "STOCK", sector: "Other", source: "https://example.test", verifiedAt: new Date(clock).toISOString() } } };
+    b.strategy = { ...sb.strategy, manualOrders: [manual] }; // No metadata needed for OTHER's sector.
     b.protectionEnabled = true; b.state.price = 100;
     for (const key of ["getUsCash", "getUsOrderableCash", "getUsOrderBook"]) b.overseasClient[key] = sb.overseasClient[key];
     let reads = 0, equityReads = 0, remaining = 10;
-    b.overseasClient.getAccountEquity = async () => ({ equity: 20000, cash: scenario === "cash-drop" && ++equityReads > 1 ? 201 : 10000 });
+    b.overseasClient.getAccountEquity = async () => {
+      if (scenario === "cash-query-failed") throw Error("settlement cash unavailable");
+      return { equity: 20000, cash: scenario === "cash-drop" && ++equityReads > 1 ? 201 : 10000 };
+    };
     b.overseasClient.getUsHistoricalExecutions = async () => {
       remaining = scenario === "changed" && ++reads > 1 ? 9 : 10;
       return [{ ...manual, filledQuantity: 10 - remaining, remainingQuantity: remaining, brokerLimitPrice: 20, brokerOrderType: "00", rawStatus: "접수" }];
     };
     b.overseasClient.getUsOpenOrders = async () => [{ ...manual, orderNo: scenario === "unknown" ? "999" : "800", remainingQuantity: remaining }];
     const r = structuredClone(sr); r.requestId = `manual-${scenario}`;
-    if (scenario === "unknown") await assert.rejects(f.runtime.execute(b, r), /목록 밖/);
+    if (scenario === "unknown") await assert.rejects(f.runtime.execute(b, r), error => /목록 밖/.test(error.message) && error.accountVerificationFailed === true);
+    else if (scenario === "cash-query-failed") await assert.rejects(f.runtime.execute(b, r), /settlement cash unavailable/);
     else {
       const result = await f.runtime.execute(b, r);
       assert.equal(result.status, scenario === "coexist" ? "ACCEPTED" : "BLOCKED", scenario);
@@ -136,6 +564,13 @@ function message(r) { return { id: r.requestId, channelId: "signal", author: { i
     assert.equal((await excluded.runtime.execute(eb, r, { manual: true })).status, "SKIPPED_MANUAL_ONLY");
     assert.equal((await excluded.runtime.executeOrDefer(eb, r)).status, "SKIPPED_MANUAL_ONLY");
     excluded.receipts.putDeferred("KIWOOM", r, 60000);
+  }
+  for (const code of ["ENTRY_STANDARD", "ENTRY_BREAKOUT", "ADD_PYRAMID", "ADD_STRONG_PULLBACK", "TAKE_PROFIT", "EXIT_PARTIAL1", "EXIT_PARTIAL2", "EXIT_FINAL", "EXIT_CRASH", "ENTRY_INVALIDATED", "ENTRY_EXPIRED"]) {
+    const r = structuredClone(sr); r.requestId = `manual-only-${code}`; r.outcome.signal.signalCode = code;
+    r.payload.action = code.startsWith("ENTRY_") && !["ENTRY_STANDARD", "ENTRY_BREAKOUT"].includes(code) ? "CHECK"
+      : code.startsWith("EXIT_") || code === "TAKE_PROFIT" ? "SELL" : "BUY";
+    assert.equal((await excluded.runtime.execute(eb, r)).status, "SKIPPED_MANUAL_ONLY", code);
+    await excluded.runtime.processMessage(message(r));
   }
   await excluded.runtime.retryDeferred();
   assert.equal(excluded.receipts.listDeferred().length, 0, "persisted queues cannot trade manual-only stocks");
@@ -257,6 +692,25 @@ function message(r) { return { id: r.requestId, channelId: "signal", author: { i
         if (grade === "GO") fullQuantity = requests[0].quantity;
         else assert.equal(requests[0].quantity, Math.floor(fullQuantity / 2));
       } else assert.equal(requests.length, 0, "execution grade cannot be bypassed by a forwarded PAPER_ENTRY verdict");
+    }
+  }
+  // Momentum entry uses its own signal price, including on a persisted verification retry.
+  for (const allocation of [false, true]) for (const brokerId of ["KIS", "KIWOOM"]) {
+    for (const valid of [true, false]) {
+      const f = fixture([brokerId], "mock", false, allocation);
+      const r: any = record(`momentum-${allocation}-${brokerId}-${valid}`);
+      Object.assign(r.payload, { schema_ver: "5.0", grade: "HALF", price: 120, trigger_price: 80,
+        sl: 110, momentum_sl: valid ? 110 : 125, htf: "D", htf_trend: "BULL", htf_ema_aligned: true, htf_above_200ma: true });
+      r.outcome.signal.signalCode = "MOMENTUM_BUY";
+      const queued = f.receipts.putDeferred(brokerId, r, 3600000);
+      f.receipts.markVerificationFailure(queued.key, Error("old sizing error"), clock - 3600000);
+      await f.runtime.retryDeferred();
+      assert.equal(Object.keys(f.receipts.state.deferred).length, 0, "sizing rejection must not loop as a broker outage");
+      assert.equal(f.brokers[0].state.requests.length, valid ? 1 : 0);
+      if (valid) assert.equal(f.brokers[0].state.requests[0].price, 120, "old trend trigger is not the momentum limit");
+      else assert(!JSON.stringify(f.receipts.state.signals).includes("DEFER_REQUIRED"));
+      await f.runtime.retryDeferred();
+      assert.equal(f.brokers[0].state.requests.length, valid ? 1 : 0, "no duplicate retry/order");
     }
   }
   for (const allocation of [false, true]) for (const brokerId of ["KIS", "KIWOOM"]) {
@@ -697,9 +1151,35 @@ function message(r) { return { id: r.requestId, channelId: "signal", author: { i
   assert.deepEqual(mixed.receipts.findPending().brokerIds.sort(), ["KIS", "KIWOOM"].sort());
   assert.equal(mixed.receipts.state.inbox.approval, undefined);
   const ownerMessage = { author: { id: "owner", bot: false }, guildId: "guild", channelId: "order", content: "둘다", reply: async () => {} };
+  const pause = fixture(["KIWOOM"], "mock"), pauseBroker: any = pause.brokers[0];
+  await pause.runtime.processOwnerCommand({ ...ownerMessage, content: "!account buy pause" });
+  assert.equal(pause.receipts.buysPaused(), true);
+  assert.equal(pause.receipts.autoTrading(), true);
+  assert.equal((await pause.runtime.execute(pauseBroker, record("paused-new"))).status, "DEFER_REQUIRED");
+  assert.equal((await pause.runtime.execute(pauseBroker, { ...record("paused-add"), risk: { verdict: "PAPER_ADD" } }, { manual: true })).status, "DEFER_REQUIRED");
+  pauseBroker.tracker.record({ requestId: "pause-held", orderNo: "pause-held", environment: "mock", market: "NASDAQ", symbol: "TEST", timeframe: "240",
+    side: "BUY", entryType: "PAPER_ENTRY", signalCode: "ENTRY_STANDARD", status: "FILLED", filledQuantity: 10, remainingQuantity: 0, fillPrice: 100, stopPrice: 95 });
+  pauseBroker.state.holdings = [{ code: "TEST", quantity: 10, tradableQuantity: 10, purchasePrice: 100, currentPrice: 94 }]; pauseBroker.state.price = 94;
+  await pause.runtime.checkManagedStops();
+  assert.equal(pauseBroker.state.requests.length, 1, "pause must retain stop sells");
+  assert.equal(pauseBroker.state.requests[0].side, "SELL");
+  const midflight = fixture(["KIWOOM"], "mock"), mb: any = midflight.brokers[0];
+  mb.overseasClient.placeUsLimitOrder = async request => {
+    midflight.receipts.setBuysPaused(true);
+    request.canSubmit();
+    mb.state.requests.push(request);
+    throw Error("paused BUY reached broker");
+  };
+  try { await midflight.runtime.execute(mb, record("pause-at-submit")); } catch (error) { assert.match(error.message, /일시정지/); }
+  assert.equal(mb.state.requests.length, 0, "pause is rechecked immediately before HTTP");
+  await pause.runtime.processOwnerCommand({ ...ownerMessage, content: "!account auto off" });
+  await pause.runtime.processOwnerCommand({ ...ownerMessage, content: "!account buy resume" });
+  assert.equal(pause.receipts.buysPaused(), false); assert.equal(pause.receipts.autoTrading(), false, "resume never overrides global OFF");
   for (const invalid of [{ guildId: "other" }, { guildId: undefined }, { author: { id: "other", bot: false } }, { author: { id: "owner", bot: true } }, { channelId: "other", channel: { name: "order" } }]) {
     assert.equal(await mixed.runtime.processApproval({ ...ownerMessage, ...invalid }), false);
     assert.equal(await mixed.runtime.processOwnerCommand({ ...ownerMessage, ...invalid, content: "!account auto off" }), false);
+    assert.equal(await mixed.runtime.processOwnerCommand({ ...ownerMessage, ...invalid, content: "!account buy pause" }), false);
+    assert.equal(mixed.receipts.buysPaused(), false);
     assert.equal(mixed.receipts.autoTrading(), true);
     assert.equal(mixed.brokers.reduce((sum, broker) => sum + broker.state.requests.length, 0), 0);
   }

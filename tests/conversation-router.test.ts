@@ -5,6 +5,7 @@ const {
   extractGroupDiscussionTopic,
   isHelpRequest,
   isAccountExecutorRequest,
+  liveActivationNotice,
   isResetRequest,
   isGroupDiscussionRequest,
   isRemainingGroupRequest,
@@ -74,6 +75,12 @@ assert.equal(naturalTradeCommand("매매 상태 보여줘"), "!trade status");
 assert.equal(naturalTradeCommand("최근 주문 보여줘"), "!trade orders");
 assert.equal(naturalTradeCommand("매매 명령어 보여줘"), "!trade help");
 assert.equal(naturalTradeCommand("매매 중지해줘"), "");
+for (const request of ["키움 실계좌 1000만원 시작", "키움 실계좌 1,000만원 시작", "실계좌 활성화해줘", "실계좌 잠금 해제해줘"]) {
+  const reply = liveActivationNotice(request);
+  assert.match(reply, /터미널/); assert.match(reply, /활성화하지 않았습니다/);
+  assert.match(reply, /최대 2종목/); assert.doesNotMatch(reply, /최대 5종목/);
+}
+for (const request of ["제미나이로 전환해줘", "실계좌 수수료는?", "실계좌 비활성화", "실계좌 시작하지마"]) assert.equal(liveActivationNotice(request), "");
 
 // A persona keeps separate Codex memory for each Discord channel.
 assert.notEqual(sessionKey("oneil", "channel-a"), sessionKey("oneil", "channel-b"));

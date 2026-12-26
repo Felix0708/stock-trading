@@ -17,7 +17,7 @@ function record() {
       indicator_stock: { rs_rating: 90, rel_vol: 2, energy: 10, energy_limit: 20, overheat: false, sb_z: 1, res_dist: 20 },
     } };
 }
-function account() { return { usdExchangeRate: 1000, orderableCash: 10000, totalAccountEquity: 20000, usHoldings: [],
+function account(): any { return { usdExchangeRate: 1000, orderableCash: 10000, totalAccountEquity: 20000, usHoldings: [],
   instrument: { kind: "STOCK", sector: "Technology" }, instruments: { TEST: { sector: "Technology" } }, metadataComplete: true, hasExistingPosition: false, protectionVerified: true }; }
 const preview = (r = record(), a = account(), orders = [], state = {}) => selectivePreview(r, a, orders, state, config, now);
 assert.equal(selectiveConfig({}), null);
@@ -58,6 +58,35 @@ for (const bad of [{ ask: 102 }, { bid: 98 }, { observedAt: now - 120000 }, { ob
   assert.throws(() => selectivePrice(record(), { ...book, ...bad }, now));
 }
 assert.equal(selectiveSignalReason(record(), config), "");
+for (const [patch, reason] of [
+  [{ energy: 21 }, "에너지 21 · 상한 20 초과"],
+  [{ energy: null }, "에너지 자료 확인 필요"],
+  [{ energy_limit: 0 }, "에너지 자료 확인 필요"],
+  [{ overheat: true }, "지표 과열 경고 ON"],
+  [{ overheat: undefined }, "지표 과열 여부 자료 없음"],
+  [{ sb_z: 2.51 }, "시그마 2.51 · 기준 2.5 이하"],
+  [{ sb_z: null }, "시그마 자료 없음"],
+] as const) {
+  const r = record(); Object.assign(r.payload.indicator_stock, patch);
+  assert(selectiveSignalReason(r, config).startsWith(reason));
+  assert.equal(preview(r).blocked, true);
+}
+for (const value of [true, undefined]) {
+  const r = record(); r.payload.sl_wide = value;
+  assert.equal(selectiveSignalReason(r, config), value === true ? "지표 손절폭 경고 ON · OFF일 때 통과" : "지표 손절폭 경고 여부 자료 없음");
+  assert.equal(preview(r).blocked, true);
+}
+const boundary = record(); boundary.payload.indicator_stock.energy = 20; boundary.payload.indicator_stock.sb_z = 2.5;
+assert.equal(selectiveSignalReason(boundary, config), "", "energy and sigma inclusive thresholds unchanged");
+for (const [code, floor] of [["ENTRY_STANDARD", 1], ["ENTRY_BREAKOUT", 1.5]] as const) {
+  const r = record(); r.outcome.signal.signalCode = code;
+  r.payload.indicator_stock.rs_rating = 80; r.payload.indicator_stock.rel_vol = floor;
+  assert.equal(selectiveSignalReason(r, config), "", "inclusive RS/volume thresholds preserved");
+  r.payload.indicator_stock.rel_vol = floor - 0.01;
+  assert.match(selectiveSignalReason(r, config), new RegExp(`기준 ${floor}배 이상`));
+  r.payload.indicator_stock.rs_rating = 79;
+  assert.equal(selectiveSignalReason(r, config), "RS 79 · 기준 80 이상");
+}
 assert.equal(preview().blocked, false); assert.equal(preview().quantity, 18);
 for (const conviction of ["S", "A"]) {
   const r = record(); r.payload.conviction = conviction; r.payload.htf_above_200ma = false;
@@ -79,13 +108,16 @@ const withManual = { ...account(), manualPending: [{ symbol: "TEST", remainingQu
 assert.match(preview(record(), withManual).reason, /수동 매수 미체결/);
 const manualSector = { ...account(), instruments: { ...account().instruments, OTHER: { sector: "Technology" } },
   manualPending: [{ symbol: "OTHER", remainingQuantity: 80, limitPrice: 100 }] };
-assert.equal(preview(record(), manualSector).blocked, true, "manual pending consumes sector cap, not bot ownership");
+assert.equal(preview(record(), manualSector).quantity, preview().quantity, "manual pending in the same sector does not reduce sizing; cash reservations are checked upstream");
 const otherSector = { ...manualSector, instruments: { ...manualSector.instruments, OTHER: { sector: "Other" } } };
 assert.equal(preview(record(), otherSector).blocked, false);
 const unknownSector = { ...otherSector, instruments: { ...otherSector.instruments, OTHER: { sector: "UNCLASSIFIED", sectorUnverified: true } } };
-assert.equal(preview(record(), unknownSector).blocked, true, "unclassified manual pending counts against every candidate sector");
+assert.equal(preview(record(), unknownSector).quantity, preview().quantity, "unclassified manual pending does not gate other symbols");
 const unknownHeld = { ...account(), instruments: unknownSector.instruments, usHoldings: [{ code: "OTHER", quantity: 80, evaluationAmount: 8000 }] };
-assert.equal(preview(record(), unknownHeld).blocked, true, "unclassified manual holdings also consume sector cap");
+assert.equal(preview(record(), unknownHeld).quantity, preview().quantity, "manual holdings do not consume a sector allowance");
+assert.equal(preview(record(), { ...manualSector, instruments: {} }).quantity, preview().quantity, "manual order sector metadata is not required");
+assert.equal(preview(record(), { ...account(), instrument: { kind: "STOCK", sectorUnverified: true } }).quantity, preview().quantity, "missing candidate sector does not gate verified stock classification");
+assert.equal(preview(record(), { ...account(), totalAccountEquity: undefined }).quantity, preview().quantity, "total account equity no longer supplies a sector denominator");
 const b = record(); b.payload.conviction = "B"; assert.equal(preview(b).quantity, 9);
 for (const schema of ["5.0", "5.1"]) for (const conviction of ["S", "A", "B"]) {
   const full = record(); full.payload.schema_ver = schema; full.payload.conviction = conviction;
@@ -108,15 +140,60 @@ for (const field of ["sl", "max_stop", "tp1", "htf", "htf_trend", "htf_ema_align
 const overheated = record(); overheated.payload.indicator_stock.energy = 21; assert.equal(preview(overheated).blocked, true);
 const resistance = record(); resistance.payload.indicator_stock.res_dist = 3; assert.equal(preview(resistance).blocked, true);
 for (const kind of ["ETF", "ETN", "OTHER"]) { const a = account(); a.instrument.kind = kind; assert.equal(preview(record(), a).blocked, true); }
+const etf = { ...account(), instrument: { kind: "ETF", sector: "Technology", leveraged: false, inverse: false } };
+assert.equal(preview(record(), etf).quantity, preview().quantity, "verified normal ETF reuses stock sizing");
+for (const flag of ["leveraged", "inverse"]) for (const value of [true, undefined, "false"]) {
+  assert.match(preview(record(), { ...etf, instrument: { ...etf.instrument, [flag]: value } }).reason, /일반 ETF 분류/);
+}
+assert.equal(preview(record(), { ...etf, metadataComplete: false }).blocked, true);
+const holdingEtf = { ...etf, instrument: { ...etf.instrument, holdingOnly: true } };
+assert.equal(preview(record(), holdingEtf).blocked, true);
+const fs = require("node:fs"), os = require("node:os"), path = require("node:path");
+const metadataDir = fs.mkdtempSync(path.join(os.tmpdir(), "etf-metadata-"));
+try {
+  const file = path.join(metadataDir, "instruments.json");
+  const env = { ACCOUNT_STRATEGY: SELECTIVE, ACCOUNT_COST_BUFFER_BPS: "10", ACCOUNT_SLIPPAGE_BUFFER_BPS: "10",
+    ACCOUNT_QUOTE_TIME_ZONE: "America/New_York", ACCOUNT_INSTRUMENT_METADATA_FILE: file };
+  fs.writeFileSync(file, "{}");
+  assert.equal(selectiveConfig(env).partialExitPolicy, null);
+  const split = selectiveConfig({ ...env, ACCOUNT_COMMISSION_BPS: "25", ACCOUNT_COST_BUFFER_BPS: "5", ACCOUNT_SLIPPAGE_BUFFER_BPS: "15" });
+  assert.equal(split.commissionBps, 25); assert.equal(split.otherCostBps, 5); assert.equal(split.costBps, 30);
+  assert.equal(split.costBps, selectiveConfig({ ...env, ACCOUNT_COST_BUFFER_BPS: "30" }).costBps, "split does not increase or lower legacy all-in cost");
+  assert.equal(selectiveConfig({ ...env, ACCOUNT_COMMISSION_BPS: "25", ACCOUNT_COST_BUFFER_BPS: "0" }).costBps, 25);
+  for (const value of ["-1", "NaN", "501"]) assert.throws(() => selectiveConfig({ ...env, ACCOUNT_COMMISSION_BPS: value }), /비용/);
+  const policy = "2026-10-shared-stages";
+  assert.equal(selectiveConfig({ ...env, ACCOUNT_PARTIAL_EXIT_POLICY: policy }).partialExitPolicy, policy);
+  assert.throws(() => selectiveConfig({ ...env, ACCOUNT_PARTIAL_EXIT_POLICY: "typo" }), /ACCOUNT_PARTIAL_EXIT_POLICY/);
+  const { policyFingerprint } = require("../src/trading/policy-study");
+  assert.notEqual(policyFingerprint(env), policyFingerprint({ ...env, ACCOUNT_PARTIAL_EXIT_POLICY: policy }));
+  const verified = selectiveConfig(env).instruments;
+  assert.equal(Object.keys(verified).length, 9);
+  assert.equal(verified.SOXX.sector, "반도체및반도체장비");
+  for (const row of Object.values(verified) as any[]) {
+    assert.equal(row.kind, "ETF"); assert.equal(row.leveraged, false); assert.equal(row.inverse, false);
+    assert.match(row.source, /^https:\/\//); assert.equal(row.verifiedAt, "2026-12-26T00:00:00.000Z");
+  }
+  for (const symbol of ["BTGD", "TQQQ", "SQQQ", "UNKNOWN"]) assert.equal(verified[symbol], undefined);
+  fs.writeFileSync(file, JSON.stringify({ SOXX: { ...verified.SOXX, holdingOnly: true } }));
+  assert.equal(selectiveConfig(env).instruments.SOXX.holdingOnly, true, "local restrictions take priority");
+  assert.equal(selectiveConfig(env).instruments.QQQ.verifiedAt, verified.QQQ.verifiedAt, "startup never renews public verification");
+  fs.writeFileSync(file, JSON.stringify({ TEST: { kind: "STOCK", source: "https://example.test", verifiedAt: "2020-01-01" } }));
+  assert.equal(selectiveConfig(env).instruments.TEST.kind, "STOCK", "sector is optional; provenance remains required");
+  fs.writeFileSync(file, "null"); assert.throws(() => selectiveConfig(env), /형식/);
+} finally { fs.rmSync(metadataDir, { recursive: true, force: true }); }
 assert.equal(preview(record(), { ...account(), hasExistingPosition: true }).blocked, true, "manual holding");
 assert.equal(preview(record(), { ...account(), usdExchangeRate: null }).blocked, true);
 assert.equal(preview(record(), { ...account(), metadataComplete: false }).blocked, true);
-assert.equal(preview(record(), { ...account(), usHoldings: [{ code: "MANUAL", quantity: 10, evaluationAmount: null }] }).blocked, true, "unknown manual value must not become zero sector exposure");
+assert.equal(preview(record(), { ...account(), usHoldings: [{ code: "MANUAL", quantity: 10, evaluationAmount: null }] }).quantity, preview().quantity, "manual valuation is not an entry filter");
+assert.equal(preview(record(), { ...account(), usHoldings: [{ code: "MANUAL", quantity: null }] }).blocked, true, "ownership still requires valid quantities");
 assert.equal(preview(record(), account(), [], { initialBudgetKrw: 20000000 }).blocked, true, "persisted budget cannot exceed policy ceiling");
-const sector = account(); sector.usHoldings = [{ code: "TEST", evaluationAmount: 8000 }]; assert.equal(preview(record(), sector).blocked, true);
+const sector = account(); sector.usHoldings = [{ code: "OTHER", quantity: 100, evaluationAmount: 19000 }];
+sector.instruments.OTHER = { sector: "Technology" };
+assert.equal(preview(record(), sector).quantity, preview().quantity, "even >40% same-sector manual exposure does not block");
 const pending = symbol => ({ environment: "live", strategyId: SELECTIVE, requestId: symbol, symbol, market: "NASDAQ", side: "BUY", entryType: "PAPER_ENTRY",
   status: "ACCEPTED", remainingQuantity: 1, filledQuantity: 0, limitPrice: 100, stopPrice: 95, plannedInvestment: 100 });
 assert.equal(preview(record(), account(), [pending("ONE"), pending("TWO")]).blocked, true, "pending buys reserve both slots");
+assert.equal(preview(record(), { ...account(), instruments: { TEST: { sector: "Technology" }, ONE: { sector: "Technology" } } }, [pending("ONE")], { initialBudgetKrw: 10000000 }).blocked, false, "same-sector pending entry is allowed inside cash/slot/risk limits");
 const small: any = {}; preview(record(), { ...account(), orderableCash: 5000 }, [], small); assert.equal(small.initialBudgetKrw, 5000000);
 preview(record(), account(), [], small); assert.equal(small.initialBudgetKrw, 5000000, "never increase initial budget");
 const entry = { orderNo: "1", requestId: "entry", environment: "live", strategyId: SELECTIVE, signalCode: "ENTRY_STANDARD", symbol: "TEST", market: "NASDAQ",
@@ -124,6 +201,9 @@ const entry = { orderNo: "1", requestId: "entry", environment: "live", strategyI
   cycleRiskCapKrw: 50000, target1: 115, target2: 125, createdAt: "2026-09-08T17:31:01Z",
   indicatorEntryHeld: true, indicatorEntryBars: 0, signalBarTime: Date.parse("2026-09-08T13:30Z") };
 const owned = managedPosition([entry], record().payload, "live");
+const peerAccount = { ...account(), usHoldings: [{ code: "OTHER", quantity: 10, currentPrice: 100, evaluationAmount: 1000 }],
+  instruments: { TEST: { sector: "Technology" }, OTHER: { sector: "Technology" } } };
+assert.equal(preview(record(), peerAccount, [{ ...entry, symbol: "OTHER", requestId: "other-entry" }], { initialBudgetKrw: 10000000 }).blocked, false, "same-sector managed holding does not block a second slot");
 for (const code of ["MOMENTUM_SELL", "PEG_SELL", "RANGE_BREAKDOWN"]) {
   const r = record(); r.outcome.signal.signalCode = code; assert.ok(positionSignalBlock(r, owned));
 }

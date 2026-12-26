@@ -140,6 +140,9 @@ function calculateWebhookPositionPreview(record: SignalRecord, account: AccountS
   if (gradeBlock) return { available: true, blocked: true, reason: gradeBlock, quantity: 0 };
   const stopPrice = effectiveStopPrice(record);
   const capitalOnly = ["PEG_PULLBACK", "PEG_REBREAK"].includes(record?.outcome?.signal?.signalCode || "") && stopPrice === null;
+  // Invalidated/missing signal protection is a terminal entry rejection, not a broker outage.
+  if (!capitalOnly && stopPrice === null) return { available: true, blocked: true, quantity: 0,
+    reasonCode: "INVALID_STOP", reason: "매수가 아래의 유효한 손절가 없음 · 주문 없음, 새 신호 필요" };
   const higher = higherTimeframeContext(payload);
   const dailyProvided = higher.trend !== undefined || higher.aligned !== undefined || higher.above200 !== undefined;
   const earlyEntry = capitalOnly || isDailyTimeframe(payload.timeframe) || (dailyProvided && (higher.trend !== "BULL"

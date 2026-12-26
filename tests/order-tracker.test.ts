@@ -50,6 +50,9 @@ try {
   assert(!restarted.markPreviousDayOrdersForReconciliation().some(o=>o.requestId==="old-signal"));
   assert.equal((closed.operatorClosure as any).brokerTerminalReason,null);
   assert.equal((closed.operatorClosure as any).previousRemainingQuantity,2);
+  assert.equal(restarted.record({ ...old, orderCheck: { reasonCode: "QUERY_FAILED" } }).status, "CLOSED", "a late pending query must not resurrect operator-closed orders");
+  assert.throws(() => restarted.record({ ...old, filledQuantity: 1, status: "PARTIALLY_FILLED" }), /추가 체결 증거/);
+  assert.equal(restarted.list().find(o => o.requestId === "old-signal").filledQuantity, 0);
   assert.throws(()=>restarted.closeByOperator(String(closed.storageKey),Number(closed.revision)));
   console.log("order-tracker test OK");
 } finally {

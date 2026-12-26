@@ -33,6 +33,7 @@ async function manualOrderSnapshot(client, confirmed, orders = []) {
   for (const group of groups.values()) {
     const rows = await client.getUsHistoricalExecutions(group[0]);
     if (!Array.isArray(rows)) throw Error("수동 주문 이력 조회 실패");
+    let datedOpen;
     for (const approved of group) {
       const matches = rows.filter(r => orderId(r.orderNo) === orderId(approved.orderNo));
       const r = matches[0];
@@ -41,7 +42,20 @@ async function manualOrderSnapshot(client, confirmed, orders = []) {
         || ![r.filledQuantity, r.remainingQuantity].every(n => Number.isSafeInteger(n) && n >= 0)
         || r.filledQuantity + r.remainingQuantity > r.orderQuantity) throw Error("확인된 수동 주문의 수량·가격·이력 불일치");
       const cancelled = r.remainingQuantity === 0 && /취소|거부|거절/.test(r.rawStatus || "") && !/접수|요청|대기/.test(r.rawStatus || "");
-      if (!cancelled && r.filledQuantity + r.remainingQuantity !== r.orderQuantity) throw Error("수동 주문 종료 증빙 미확인");
+      const zeroRemainder = r.remainingQuantity === 0 && (r.rawStatus === "무효주문"
+        || (r.rawStatus === "부분체결" && r.filledQuantity > 0 && r.filledQuantity < r.orderQuantity));
+      if (zeroRemainder) {
+        // Kiwoom can retain the partial-fill label after the unfilled remainder ends.
+        // Require dated zero-remaining history AND no contradictory dated open order.
+        datedOpen ??= await client.getUsOpenOrders({ date: approved.date, symbol: approved.symbol, exchange: approved.exchange });
+        if (!Array.isArray(datedOpen)) throw Error("수동 주문 날짜별 미체결 목록 형식 오류");
+        const matches = datedOpen.filter(o => orderId(o.orderNo) === orderId(approved.orderNo));
+        if (matches.length > 1 || matches.some(o => o.symbol !== approved.symbol || o.side !== "BUY"
+          || (o.date && o.date !== approved.date) || o.limitPrice !== approved.limitPrice || o.remainingQuantity !== 0)) {
+          throw Error("수동 주문 종료 이력과 날짜별 미체결 불일치");
+        }
+      }
+      if (!cancelled && !zeroRemainder && r.filledQuantity + r.remainingQuantity !== r.orderQuantity) throw Error("수동 주문 종료 증빙 미확인");
       if (r.remainingQuantity > 0) pending.push({ ...approved, remainingQuantity: r.remainingQuantity });
     }
   }

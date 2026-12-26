@@ -66,6 +66,19 @@ function isAccountExecutorRequest(content) {
     || ["주문실행기상태보여줘", "주문실행기상태확인"].includes(text);
 }
 
+function liveActivationNotice(content) {
+  const text = normalize(content).replace(/,/g, "");
+  if (!/실계좌|실거래|실주문/.test(text) || !/시작|활성화|켜|전환|잠금해제/.test(text)
+    || /중지|비활성|하지마|켜지마/.test(text)) return "";
+  return [
+    "이 Discord 메시지로는 실계좌를 활성화하지 않았습니다. AI 답변은 실행 확인이 아닙니다.",
+    "`키움 실계좌 1000만원 시작`은 Discord 명령이 아니라 **터미널의 최초 가동 확인 질문**에 입력하는 문구입니다.",
+    "프로젝트 폴더의 터미널에서 `sh start-kiwoom-live-first.sh`를 실행한 뒤, 점검이 끝나고 나오는 질문에 입력하세요. 실행 중인 신호·모의 탭 대신 별도 탭을 사용하세요.",
+    "선택형 전략은 총 운용 상한 1,000만원·최대 2종목입니다. 계좌자산 1,000만원의 10%를 운용한다는 뜻이 아닙니다.",
+    "현재 활성 여부는 이 안내로 판단할 수 없습니다. 실계좌 전용 시스템 채널의 실행기 상태로 확인해야 합니다. 기존 기록이 있으면 최초 가동 스크립트를 다시 실행하거나 기록을 지우지 마세요. 재시작은 사용자가 터미널에서 `sh start-executor.sh .env.account.live`를 실행합니다. 별도 재개 문구 없이 기존 상태 점검 후 시작하며 종료는 Ctrl+C입니다.",
+  ].join("\n");
+}
+
 function naturalTradeCommand(content) {
   const text = normalize(content);
   if (["매매상태", "자동매매상태", "매매상태보여줘", "매매상태알려줘", "자동매매상태보여줘"].includes(text)) return "!trade status";
@@ -101,6 +114,7 @@ function pickResponder({ content, fixedPersonaId = "", lastPersonaId = "", perso
 module.exports = {
   extractGroupDiscussionTopic,
   isAccountExecutorRequest,
+  liveActivationNotice,
   isHelpRequest,
   isResetRequest,
   isGroupDiscussionRequest,

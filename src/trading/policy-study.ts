@@ -8,14 +8,16 @@ const POLICY_FILES = ["trading", "brokers", "executor", "signals"].flatMap(direc
   .concat("../discord/discord-signal-envelope.ts");
 function policyFingerprint(env = process.env) {
   const hash = createHash("sha256");
+  hash.update(`ACCOUNT_EXECUTION_MODE=${env.ACCOUNT_EXECUTION_MODE || "signals"}\n`);
   if (env.ACCOUNT_CREDENTIALS_FILE) for (const file of ["scripts/account-credentials.cjs", "scripts/kiwoom-live-first-start.ts", "scripts/kiwoom-live-readiness.ts", "scripts/kiwoom-live-readonly.ts", "scripts/kiwoom-adopt-intc.ts", "scripts/run-service.cjs", "scripts/network-failure.cjs", "start-executor.sh", "start-kiwoom-live-first.sh", "start-kiwoom-live-resume.sh"]) { hash.update(file); hash.update(fs.readFileSync(path.join(__dirname, "../..", file))); }
   for (const file of POLICY_FILES) {
     hash.update(file); hash.update(fs.readFileSync(path.join(__dirname, file)));
   }
-  for (const key of ["ACCOUNT_STRATEGY", "ACCOUNT_COST_BUFFER_BPS", "ACCOUNT_SLIPPAGE_BUFFER_BPS", "ACCOUNT_QUOTE_TIME_ZONE"]) hash.update(`${key}=${env[key] || "default"}\n`);
+  for (const key of ["ACCOUNT_STRATEGY", "ACCOUNT_STRATEGY_STARTED_AT", "ACCOUNT_PARTIAL_EXIT_POLICY", "ACCOUNT_COMMISSION_BPS", "ACCOUNT_COST_BUFFER_BPS", "ACCOUNT_SLIPPAGE_BUFFER_BPS", "ACCOUNT_QUOTE_TIME_ZONE"]) hash.update(`${key}=${env[key] || "default"}\n`);
   if (env.ACCOUNT_INSTRUMENT_METADATA_FILE) hash.update(fs.readFileSync(env.ACCOUNT_INSTRUMENT_METADATA_FILE));
   if (env.ACCOUNT_MANUAL_ORDERS_FILE) hash.update(fs.readFileSync(env.ACCOUNT_MANUAL_ORDERS_FILE));
   hash.update(`ACCOUNT_MANUAL_ONLY_SYMBOLS=${env.ACCOUNT_MANUAL_ONLY_SYMBOLS || ""}\n`);
+  hash.update(`KIWOOM_OVERNIGHT_SELL_ENABLED=${env.KIWOOM_OVERNIGHT_SELL_ENABLED || "false"}\n`);
   for (const key of ["ACCOUNT_ENTRY_ALLOCATION", "ACCOUNT_BROKER_PROTECTION", "KIS_LIVE_AFTER_MARKET_EXTENDED", "ACCOUNT_AUTO_CAP_RATIO", "ACCOUNT_MAX_OPEN_RISK_RATIO", "MAX_OPEN_POSITIONS", "PARTIAL_EXIT_1_RATIO", "PARTIAL_EXIT_2_RATIO", "BUY_APPROVAL_TTL_MINUTES", "ACCOUNT_SIGNAL_MAX_AGE_MINUTES", "KIS_SIGNAL_MAX_AGE_MINUTES"]) hash.update(`${key}=${env[key] || "default"}\n`);
   return hash.digest("hex");
 }
@@ -23,7 +25,7 @@ function assertLivePolicy(environments, readOnly, hash, env = process.env) {
   if (!readOnly && Object.values(environments).includes("live") && env.ACCOUNT_APPROVED_POLICY_HASH !== hash) throw Error(`실계좌 정책 검토·고정 필요: ACCOUNT_APPROVED_POLICY_HASH=${hash}`);
 }
 
-// A research deadline, not an order deadline. Reuse the exchange calendar, including holidays/DST.
+// Shared next-session close for research and daily candidates, including holidays/DST.
 function nextDailyClose(exchange, at) {
   if (!["KRX", "KOSPI", "KOSDAQ", "NASDAQ", "NYSE", "AMEX", "NYSEARCA", "ARCA", "BATS"].includes(exchange)) return null;
   const { domesticSessionClock, usSessionClock } = require("./paper-order-executor");

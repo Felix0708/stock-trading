@@ -100,6 +100,7 @@ function entryReferencePrice(record) {
   const p = record.payload || {};
   const signalPrice = record.originalSignalPrice ?? p.price;
   return SUPPORTED_SCHEMA_VERSIONS.has(String(p.schema_ver)) && record.outcome?.decision === "ENTRY_CANDIDATE"
+    && ["ENTRY_STANDARD", "ENTRY_BREAKOUT", "ENTRY_AGGRESSIVE"].includes(record.outcome?.signal?.signalCode)
     && typeof p.trigger_price === "number" && Number.isFinite(p.trigger_price) && p.trigger_price > 0
     ? Math.min(signalPrice, p.trigger_price) : signalPrice;
 }

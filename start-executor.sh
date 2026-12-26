@@ -35,7 +35,7 @@ lock_file=${TMPDIR:-/tmp}/$lock_name
 
 . ./scripts/use-project-node.sh
 # Independent read-only balances for configured mock/live accounts. Does not change order environments.
-if [ "$env_file" = ".env.account" ]; then
+if [ "$env_file" = ".env.account" ] && [ "${START_ASSET_READER:-true}" != false ]; then
   mkdir -p .runtime
   sh start-asset-reader.sh >>.runtime/asset-reader.log 2>&1 &
 fi

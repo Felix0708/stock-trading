@@ -66,6 +66,10 @@ function intcAdoption(holdings, records, orders, now = Date.now(), initialBudget
 }
 
 async function prepareIntcAdoption(profile, { existingOnly = false } = {}) {
+  if (profile.ACCOUNT_STRATEGY === "LA-1D-RTH-1.0") {
+    if (existingOnly) return null;
+    throw Error("일봉 전략은 새 신호로만 진입합니다. 과거 INTC 수동 보유를 재편입하지 않습니다.");
+  }
   if (require("../src/trading/position-ownership").manualOnlySymbols(profile.ACCOUNT_MANUAL_ONLY_SYMBOLS).includes("INTC")) {
     if (existingOnly) return null;
     throw Error("INTC는 수동 전용 종목입니다. 자동 편입하지 않습니다.");

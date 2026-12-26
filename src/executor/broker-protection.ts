@@ -3,7 +3,7 @@ const { randomUUID } = require("node:crypto");
 const { managedPosition, sameInstrument, manualOnly } = require("../trading/position-ownership");
 const { koreanDate, executionDateMatches } = require("./account-evidence");
 const { usSession } = require("../trading/paper-order-executor");
-const TERMINAL = new Set(["FILLED", "CANCELLED", "REJECTED", "EXPIRED"]);
+const TERMINAL = new Set(["FILLED", "CANCELLED", "REJECTED", "EXPIRED", "CLOSED"]);
 const brokerStop = order => order.orderStyle === "BROKER_STOP";
 const brokerTarget = order => order.orderStyle === "BROKER_TP";
 const brokerExit = order => brokerStop(order) || brokerTarget(order);
@@ -52,9 +52,10 @@ async function refreshProtection(broker, order) {
   if (row.orderQuantity !== order.orderQuantity || !Number.isInteger(row.filledQuantity) || row.filledQuantity < order.filledQuantity
     || !Number.isInteger(row.remainingQuantity) || row.remainingQuantity < 0 || row.filledQuantity + row.remainingQuantity > row.orderQuantity
     || (row.filledQuantity > 0 && !(row.fillPrice > 0)) || row.brokerOrderType !== (brokerTarget(order) ? "00" : "35")) throw Error("SL/TP 주문 유형·수량·체결 증빙 불일치");
-  const status = row.status || (row.rawStatus?.includes("거부") ? "REJECTED" : row.rawStatus?.includes("취소") ? "CANCELLED"
+  const status = row.rawStatus === "무효주문" ? "EXPIRED" : row.status || (row.rawStatus?.includes("거부") ? "REJECTED" : row.rawStatus?.includes("취소") ? "CANCELLED"
     : row.filledQuantity === row.orderQuantity ? "FILLED" : row.remainingQuantity === 0 ? "CANCELLED" : row.filledQuantity > 0 ? "PARTIALLY_FILLED" : "ACCEPTED");
-  if ((status === "FILLED" && (row.filledQuantity !== row.orderQuantity || row.remainingQuantity !== 0))
+  if ((status === "EXPIRED" && (row.rawStatus !== "무효주문" || row.remainingQuantity !== 0 || row.filledQuantity !== 0))
+    || (status === "FILLED" && (row.filledQuantity !== row.orderQuantity || row.remainingQuantity !== 0))
     || (status === "CANCELLED" && (row.remainingQuantity !== 0 || !/취소/.test(row.rawStatus || "") || /접수|요청|대기/.test(row.rawStatus)))
     || (status === "REJECTED" && (row.filledQuantity !== 0 || !/거부|거절/.test(row.rawStatus || "")))) throw Error("STOP 종료 증빙 미확인 · 취소 접수를 완료로 간주하지 않습니다.");
   if (!sameDay && !TERMINAL.has(status)) throw Error("지난 거래일 STOP 유효기간 미확인 · 재등록 보류");
@@ -218,7 +219,7 @@ async function releaseTargets(broker, receipts, payload, canSubmit) {
 async function ensureTargets(broker, receipts, payload, canSubmit) {
   let owned = managedPosition(broker.tracker.list(), payload, broker.environment);
   const entry = broker.tracker.list().find(o => o.requestId === owned.entryRequestId);
-  if (!owned.quantity || entry?.strategyId !== "LA-4H-SELECTIVE-1.2") return [];
+  if (!owned.quantity || !require("../trading/strategy-id").selectiveStrategy(entry?.strategyId)) return [];
   const active = currentTargets(broker, receipts, payload);
   // Other exit signals or externally reduced ownership must release reservations before resizing.
   if (active.some(o => o.positionEntryRequestId !== owned.entryRequestId)
@@ -268,7 +269,7 @@ async function ensureTargets(broker, receipts, payload, canSubmit) {
       order = broker.tracker.record({ ...accepted, requestId: intent.requestId, orderStyle: "BROKER_TP", orderStrategy: `${plan.stage} 증권사 지정가 사전 주문`,
         environment: broker.environment, brokerLabel: `${broker.label || broker.id} ${broker.environment === "live" ? "실계좌" : "모의계좌"}`,
         market: payload.exchange, exchange, timeframe: owned.timeframe, source: "BROKER_TARGET", name: payload.name, koreanName: payload.koreanName,
-        strategyId: entry.strategyId, signalCode: "TAKE_PROFIT", executorReportable: true, positionEntryRequestId: owned.entryRequestId,
+        strategyId: entry.strategyId, partialExitPolicy: entry.partialExitPolicy, signalCode: "TAKE_PROFIT", executorReportable: true, positionEntryRequestId: owned.entryRequestId,
         partialExitStage: plan.stage, createdAt: intent.createdAt, orderQuantity: quantity, filledQuantity: 0, remainingQuantity: quantity, limitPrice: price });
       receipts.reservePartialExit(broker.id, order);
     } catch (error) {
@@ -287,6 +288,7 @@ async function ensureTargets(broker, receipts, payload, canSubmit) {
 
 async function ensureProtection(broker, receipts, payload, canSubmit, now = () => new Date()) {
   if (manualOnly(broker, payload.ticker)) return { status: "MANUAL_ONLY", reason: "수동 전용 종목 · SL/TP 자동 등록·변경 없음" };
+  if (managedPosition(broker.tracker.list(), payload, broker.environment).manualPlanRevision) return { status: "SERVER_MONITORED", reason: "수동 지정 계획 · 서버 가격 감시 (증권사 STOP 등록 아님)" };
   for (const order of currentTargets(broker, receipts, payload)) {
     const refreshed = await refreshProtection(broker, order);
     receipts.reservePartialExit(broker.id, refreshed);
@@ -307,4 +309,4 @@ async function ensureProtection(broker, receipts, payload, canSubmit, now = () =
 }
 
 module.exports = { brokerStop, brokerTarget, brokerExit, protectionReadiness, protectionIntent, currentProtection, currentTargets,
-  refreshProtection, releaseProtection, ensureProtection, protectionReport };
+  refreshProtection, releaseTargets, releaseProtection, ensureProtection, protectionReport };

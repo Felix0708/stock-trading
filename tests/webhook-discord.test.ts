@@ -4,8 +4,6 @@ const assert = require("node:assert/strict");
 const { decodeSignalEmbed, encodeSignalEnvelope, TRANSPORT_URL_PREFIX } = require("../src/discord/discord-signal-envelope");
 const {
   formatBrokerStartup,
-  formatBuyApproval,
-  formatDailyJournal,
   formatDeferredOrder,
   formatDeferredVerification,
   formatExecutorError,
@@ -38,7 +36,7 @@ const normal = formatWebhookRecord(base);
 assert.match(formatWebhookRecord({ ...base, risk: { ...base.risk, openCount: 6, maxOpenPositions: null } }).text,
   /모의 보유\*\*: 6 \/ 종목 수 제한 없음/);
 assert.equal(normal.channel, "signal");
-assert.deepEqual(targetSignalChannels(base), ["국장-진입", "국장-매매신호"]);
+assert.deepEqual(targetSignalChannels(base), ["국장-시그널", "매매신호"]);
 assert(normal.text.includes("💰 정석 진입 @SR↩"));
 assert(normal.text.includes("ENTRY_STANDARD"));
 assert(normal.text.includes("생성 안 됨"));
@@ -72,8 +70,10 @@ const observationRecord = {
   },
 };
 const observation = formatWebhookRecord(observationRecord);
-assert.equal(observation.targetChannel, "미국-관찰");
-assert.deepEqual(targetSignalChannels(observationRecord), ["미국-관찰"]);
+assert.equal(observation.targetChannel, "미국-시그널");
+assert.deepEqual(targetSignalChannels(observationRecord), ["미국-시그널", "매매신호"]);
+assert.equal(observation.transportEmbed.author.name, "관찰정보 연동");
+assert.equal(decodeSignalEmbed(observation.transportEmbed).risk.verdict, "NO_ACTION");
 assert(observation.text.includes("TradingView 관찰 신호"));
 assert.equal(observation.embed.color, 0xFEE75C);
 
@@ -85,7 +85,7 @@ assert.deepEqual(targetSignalChannels({
   ...base,
   payload: { ...base.payload, ticker: "NVDA", name: "NVIDIA", exchange: "NASDAQ" },
   orderAttempt: { status: "ERROR", reason: "키움 주문 실패" },
-}), ["미국-진입", "미국-매매신호"]);
+}), ["미국-시그널", "매매신호"]);
 assert.equal(usTrade.embed.author, undefined);
 assert.equal(decodeSignalEmbed(usTrade.transportEmbed).requestId, base.requestId);
 assert((usTrade.transportEmbed?.description || usTrade.embed.description).includes("엔비디아 (NVDA)"));
@@ -98,13 +98,13 @@ const domesticObservation = formatWebhookRecord({
   risk: { verdict: "NO_ACTION", reason: "주문 대상이 아닌 신호" },
   outcome: { ...base.outcome, decision: "INFO_ONLY", signal: { signalCode: "SETUP_FORMING" } },
 });
-assert.equal(domesticObservation.targetChannel, "국장-관찰");
+assert.equal(domesticObservation.targetChannel, "국장-시그널");
 
 const dailyReview = formatWebhookRecord({
   ...base,
   risk: { verdict: "REVIEW_DAILY_CONFIRMATION", reason: "일봉 강세·정배열 미확정 — 주문 없이 검토" },
 });
-assert.equal(dailyReview.targetChannel, "국장-진입");
+assert.equal(dailyReview.targetChannel, "국장-시그널");
 assert(dailyReview.text.includes("TradingView 진입 신호"));
 
 const pendingApproval = formatWebhookRecord({
@@ -114,13 +114,13 @@ const pendingApproval = formatWebhookRecord({
 assert.deepEqual(targetSignalChannels({
   ...base,
   risk: { verdict: "BUY_PENDING_APPROVAL" },
-}), ["국장-진입", "국장-매매신호"]);
+}), ["국장-시그널", "매매신호"]);
 
 assert.deepEqual(targetSignalChannels({
   ...base,
   payload: { ...base.payload, action: "SELL" },
   outcome: { ...base.outcome, decision: "PARTIAL_EXIT_CANDIDATE", signal: { signalCode: "EXIT_PARTIAL_1" } },
-}), ["국장-관리", "국장-매매신호"]);
+}), ["국장-시그널", "매매신호"]);
 
 const sized = formatWebhookRecord({
   ...base,
@@ -256,17 +256,6 @@ const legacySeaOrder = formatOrderStatus({
 });
 assert.equal(legacySeaOrder.embed.description, "**씨 (SE)**");
 
-const approval = formatBuyApproval(base, {
-  ticker: "005930", name: "삼성전자",
-}, 15);
-assert.equal(approval.embed.title, "⏳ BUY 승인 대기 · A");
-assert(approval.embed.description.includes("삼성전자 (005930)"));
-assert(approval.embed.fields.some((field) => field.name === "승인" && field.value.includes("사줘 005930")));
-
-const journal = formatDailyJournal("2026-08-21", ["- 09:10 · **BUY** · 삼성전자 (005930) · 1주 @ 80,000원"]);
-assert.equal(journal.embed.title, "📘 2026-08-21 모의매매 일지");
-assert(journal.embed.description.includes("삼성전자 (005930)"));
-assert.equal(formatDailyJournal("2026-08-21", [], "한투 모의계좌").embed.footer.text, "한투 모의계좌 체결 기준");
 assert.equal(
   formatBrokerStartup("공통 신호 서버", "드러켄밀러#2229", "TradingView 웹훅 수신 · 계좌 중립 신호 전달"),
   "✅ 공통 신호 서버 연결 · 드러켄밀러#2229\nTradingView 웹훅 수신 · 계좌 중립 신호 전달 · 실계좌 차단",

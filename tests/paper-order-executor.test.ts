@@ -7,22 +7,17 @@ const path = require("node:path");
 const { OrderTracker } = require("../src/trading/order-tracker");
 const {
   domesticSession, isDomesticBuySession, isDomesticOrderSession,
-  isUsBuySession, isUsMarketClosedError, isUsOrderSession, isUsRegularSession,
-  shouldDeferEntry, shouldDeferOrder, shouldDeferUsEntry, shouldDelayEntry, shouldDelayOrder, shouldDelayUsEntry, usSession,
+  isUsBuySession, isUsMarketClosedError, isUsOrderSession,
+  shouldDeferEntry, shouldDeferOrder, shouldDelayEntry, shouldDelayOrder, shouldDelayUsEntry, usSession,
   partialExitQuantity, partialExitRatio, partialExitStage,
   previewTradableQuantity,
   nextOrderCheck,
-  refreshPaperOrder, submitPaperOrder, trackPaperOrder, submitPaperTestOrder, trackPaperTestOrder,
+  refreshPaperOrder, submitPaperOrder, trackPaperOrder,
 } = require("../src/trading/paper-order-executor");
 
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), "paper-order-test-"));
-const tracker = new OrderTracker(path.join(directory, "orders.json"));
 const domesticOrders = [];
 const options = {
-  enabled: true,
-  symbol: "005930",
-  lockFile: path.join(directory, "lock.json"),
-  tracker,
   client: {
     placeDomesticMarketOrder: async (request) => {
       domesticOrders.push(request);
@@ -58,18 +53,19 @@ const record = {
   assert.equal(domesticSession(new Date("2026-09-24T01:00:00Z")), "CLOSED");
   assert.equal(domesticSession(new Date("2026-06-03T01:00:00Z")), "CLOSED");
   assert.equal(domesticSession(new Date("2026-12-31T01:00:00Z")), "CLOSED");
-  assert.equal(domesticSession(new Date("2027-01-04T01:00:00Z")), "CLOSED"); // no unverified calendar assumption
+  assert.equal(domesticSession(new Date("2027-01-04T01:00:00Z")), "CLOSED"); // 2027 opening-day special hours
+  assert.equal(domesticSession(new Date("2027-01-05T01:00:00Z")), "REGULAR");
+  assert.equal(domesticSession(new Date("2027-07-19T01:00:00Z")), "CLOSED"); // Constitution Day substitute holiday
+  assert.equal(domesticSession(new Date("2028-01-03T01:00:00Z")), "CLOSED"); // no unverified calendar assumption
   const { calendarNotices } = require("../src/trading/market-calendar");
   assert(calendarNotices(new Date("2026-10-21T00:00:00Z")).some(notice => notice.includes("2026-11-19")));
-  assert(calendarNotices(new Date("2026-12-15T00:00:00Z")).some(notice => notice.includes("KR 2027")));
+  assert(calendarNotices(new Date("2026-12-15T00:00:00Z")).some(notice => notice.includes("2027-01-04")));
+  assert(calendarNotices(new Date("2027-12-15T00:00:00Z")).some(notice => notice.includes("KR 2028")));
   assert.deepEqual(calendarNotices(new Date("2026-09-07T00:00:00Z")), []);
   assert.equal(new Date(nextOrderCheck({ ...calendarBuy, payload: { exchange: "KRX", action: "BUY" } }, new Date("2026-09-24T01:00:00Z"))).toISOString(), "2026-09-28T00:00:00.000Z");
   assert.equal(isUsMarketClosedError(new Error("키움 모의투자 요청 실패: [20000](RC4058:모의투자 장종료)")), true);
   assert.equal(isUsMarketClosedError(new Error("한투 모의 API 실패 [VTTT1002U]: 모의투자 장종료 입니다.")), true);
   assert.equal(isUsMarketClosedError(new Error("키움 모의투자 요청 실패: 주문가능금액 부족")), false);
-  assert.equal(isUsRegularSession(new Date("2026-08-24T13:31:00.000Z")), true);
-  assert.equal(isUsRegularSession(new Date("2026-08-22T13:31:00.000Z")), false);
-  assert.equal(isUsRegularSession(new Date("2026-08-24T20:00:00.000Z")), false);
   assert.equal(usSession(new Date("2026-08-24T12:00:00.000Z")), "PRE");
   assert.equal(usSession(new Date("2026-08-24T20:00:00.000Z")), "AFTER");
   assert.equal(usSession(new Date("2026-08-25T00:00:00.000Z")), "CLOSED");
@@ -117,15 +113,6 @@ const record = {
   }
   assert.equal(shouldDelayOrder(calendarSell, new Date("2026-12-09T00:00:00Z"), { id: "KIS", environment: "live", afterMarketExtended: true }), true);
   assert.equal(shouldDelayOrder(calendarSell, new Date("2026-09-08T20:00:00Z"), { environment: "live" }), true);
-  assert.equal(shouldDeferUsEntry({
-    payload: { exchange: "NASDAQ", action: "BUY" }, risk: { verdict: "PAPER_ENTRY" },
-  }, new Error("[20000](RC4058:모의투자 장종료)")), true);
-  assert.equal(shouldDeferUsEntry({
-    payload: { exchange: "NYSE", action: "BUY" }, risk: { verdict: "PAPER_ENTRY" },
-  }, new Error("한투 모의 API 실패 [VTTT1002U]: 모의투자 장종료 입니다.")), true);
-  assert.equal(shouldDeferUsEntry({
-    payload: { exchange: "NASDAQ", action: "SELL" }, risk: { verdict: "PAPER_EXIT" },
-  }, new Error("[20000](RC4058:모의투자 장종료)")), false);
   assert.equal(shouldDeferEntry({
     payload: { exchange: "KRX", action: "BUY" }, risk: { verdict: "PAPER_ENTRY" },
   }, new Error("장종료")), true);
@@ -149,14 +136,15 @@ const record = {
   assert.equal(partialExitRatio({ outcome: { signal: { signalCode: "TAKE_PROFIT", tpLevel: 2 } } }, {}), 0.5);
   assert.equal(partialExitStage({ outcome: { signal: { signalCode: "EXIT_PARTIAL_1" } } }), "TREND_TRIM1");
   assert.equal(partialExitStage({ outcome: { signal: { signalCode: "TAKE_PROFIT", tpLevel: 2 } } }), "TP2");
+  for (const level of [1, 2]) {
+    const shared = { strategyId: "LA-4H-SELECTIVE-1.2", partialExitPolicy: "2026-10-shared-stages",
+      outcome: { signal: { signalCode: `EXIT_PARTIAL_${level}` } } };
+    assert.equal(partialExitStage(shared), `TP${level}`);
+    assert.equal(partialExitStage({ ...shared, strategyId: "other" }), `TREND_TRIM${level}`);
+  }
   assert.equal(previewTradableQuantity({ currentHoldings: [{ code: "SE", tradableQuantity: 63 }] }, "SE"), 63);
   assert.equal(previewTradableQuantity({ currentHoldings: [{ code: "A005930", tradableQuantity: 8 }] }, "005930"), 8);
   assert.equal(previewTradableQuantity(null, "SE"), null);
-  assert.equal((await submitPaperTestOrder({ ...record, payload: { ...record.payload, ticker: "000001" } }, options)).status, "BLOCKED");
-  const accepted = await submitPaperTestOrder(record, options);
-  assert.equal(accepted.orderQuantity, 1);
-  assert.equal((await submitPaperTestOrder(record, options)).status, "BLOCKED");
-  assert.equal((await trackPaperTestOrder(accepted, { ...options, attempts: 1, delayMs: 0 })).status, "FILLED");
 
   const autoTracker = new OrderTracker(path.join(directory, "auto-orders.json"));
   autoTracker.record({ orderNo: "entry-aapl", market: "NASDAQ", symbol: "AAPL", side: "BUY", entryType: "PAPER_ENTRY", timeframe: "D", environment: "mock", status: "FILLED", filledQuantity: 8, fillPrice: 230, createdAt: "2026-09-07T14:00:00Z" });

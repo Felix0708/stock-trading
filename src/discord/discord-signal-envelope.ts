@@ -9,6 +9,7 @@ const TRANSPORT_URL_PREFIX = "https://discord.com/#";
 const ALLOWED_VERDICTS = new Set([
   "BUY_PENDING_APPROVAL", "PAPER_ENTRY", "PAPER_ADD", "PAPER_PARTIAL_EXIT", "PAPER_EXIT",
   "WAIT", "KEEP", "REVIEW_PARTIAL_EXIT",
+  "NO_ACTION",
   "BLOCKED_EXCHANGE",
 ]);
 const PAYLOAD_FIELDS = [
@@ -24,7 +25,7 @@ const PAYLOAD_FIELDS = [
 // Keep the v7 decision evidence across the Discord boundary. This is indicator
 // context only, never evidence of broker ownership or a completed exit.
 const INDICATOR_FIELDS = {
-  stock: "rs_rating rel_vol res_dist energy energy_limit overheat sb_z rs_line_high",
+  stock: "ema_align rs_rating rel_vol res_dist energy energy_limit overheat sb_z rs_line_high",
   market: "bad sector htf_volume htf_trend htf_align htf_above200",
   position: "entry avg bars trail_sl trim_n pyramid held tp1_hit tp2_hit exit_strategy",
   exit: "weak no_trend depth_atr",
@@ -49,6 +50,7 @@ function checksum(value) {
 
 function encodeSignalEnvelope(record) {
   if (!ALLOWED_VERDICTS.has(record?.risk?.verdict)) return null;
+  if (record.risk.verdict === "NO_ACTION" && record.outcome?.decision !== "INFO_ONLY") return null;
   // Japanese trade intents reach the executor as an explicit non-executable status.
   if (record.risk.verdict === "BLOCKED_EXCHANGE" && (signalMarket(record)?.id !== "JP"
     || !["ENTRY_CANDIDATE", "ADD_CANDIDATE", "EXIT_CANDIDATE", "PARTIAL_EXIT_CANDIDATE", "REVIEW_PARTIAL_EXIT", "WAIT_FOR_CONFIRMATION", "KEEP_IF_FILLED", "EXIT_IF_FILLED"].includes(record.outcome?.decision))) return null;
@@ -83,6 +85,7 @@ function decodeSignalEnvelope(value) {
       throw new Error("required fields");
     }
     if (!ALLOWED_VERDICTS.has(decoded?.risk?.verdict)) throw new Error("verdict");
+    if (decoded.risk.verdict === "NO_ACTION" && decoded.outcome?.decision !== "INFO_ONLY") throw new Error("observation decision");
     return decoded;
   } catch (error) {
     throw new Error("Discord 신호 봉투가 손상되었거나 올바르지 않습니다.", { cause: error });

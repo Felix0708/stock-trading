@@ -28,13 +28,6 @@ function clip(value, max) {
   return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 }
 
-function signalPrice(value, exchange) {
-  if (!Number.isFinite(value)) return display(value);
-  return DOMESTIC_EXCHANGES.has(exchange)
-    ? `${value.toLocaleString("ko-KR")}원`
-    : `$${value.toLocaleString("en-US", { maximumFractionDigits: 4 })}`;
-}
-
 function formatOrderStatus(order) {
   const [icon, label, color] = ORDER_STATUS[order.status] || ["ℹ️", display(order.status), 0x5865F2];
   const identity = formatInstrumentLabel({ ...order, ticker: order.symbol });
@@ -66,7 +59,7 @@ function formatOrderStatus(order) {
       fields: [
         { name: "수량", value: `주문 ${display(order.orderQuantity)}주 · 체결 ${display(order.filledQuantity)}주 · 잔량 ${display(order.remainingQuantity)}주` },
         ...(order.strategyId ? [{ name: "실행 전략", value: order.strategyId }] : []),
-        ...(order.strategyId === "LA-4H-SELECTIVE-1.2" && order.entryType === "PAPER_ENTRY"
+        ...(require("../trading/strategy-id").selectiveStrategy(order.strategyId) && order.entryType === "PAPER_ENTRY"
           ? [{ name: "손절 방식 · 증권사 STOP API", value: `기준 ${Number.isFinite(order.stopPrice) ? money(order.stopPrice, currency) : "미확인"}\n체결된 자동관리분에 STOP 등록 · 실제 접수·확인은 별도 보호 STOP 카드에서 확인` },
             { name: "익절 목표 · 증권사 지정가 사전 주문", value: `1차 ${Number.isFinite(order.target1) ? money(order.target1, currency) : "미확인"} / 2차 ${Number.isFinite(order.target2) ? money(order.target2, currency) : "미확인"}\n매수 체결 후 등록 · 실제 접수·확인은 별도 TP 주문 카드 · 주문수량 제한 시 SL 유지/TP 미등록 표시 · OCO 아님` }] : []),
         ...(["LOCAL_LIVE_STOP", "LOCAL_TAKE_PROFIT"].includes(order.source)
@@ -120,40 +113,7 @@ function formatTradeJournal(order) {
   };
 }
 
-function formatBuyApproval(record, approval, ttlMinutes) {
-  const payload = record.payload || {};
-  const earlyEntry = record.positionPreview?.earlyEntry === true;
-  const identity = formatInstrumentLabel({ ...payload, ...approval });
-  return {
-    channel: "system",
-    embed: {
-      color: 0xFEE75C,
-      title: `⏳ BUY 승인 대기 · ${display(payload.conviction)}`,
-      description: `**${identity} · ${display(payload.exchange)}**\n${signalPrice(payload.price, payload.exchange)} · SL ${signalPrice(payload.sl, payload.exchange)} · R/R ${display(payload.rr)}`,
-      fields: [
-        { name: "신호", value: clip(payload.type, 1024) },
-        { name: "규모", value: earlyEntry ? "소액 진입 · 위험 0.25% · 종목 최대 10%" : "일반 진입 · 종목 총 최대 20%" },
-        { name: "승인", value: `\`사줘 ${display(approval.ticker)}\` · ${display(ttlMinutes)}분 안에 입력` },
-      ],
-      footer: { text: "승인 전에는 주문이 생성되지 않습니다" },
-      ...(record.receivedAt ? { timestamp: record.receivedAt } : {}),
-    },
-    text: `BUY 승인 대기 · ${identity}`,
-  };
-}
 
-function formatDailyJournal(date, entries, brokerLabel = "키움 모의계좌") {
-  return {
-    channel: "system",
-    embed: {
-      color: 0x5865F2,
-      title: `📘 ${date} 모의매매 일지`,
-      description: clip(entries.join("\n") || "체결 내역 없음", 4096),
-      footer: { text: `${brokerLabel} 체결 기준` },
-    },
-    text: `${date} 모의매매 일지`,
-  };
-}
 
 function formatDeferredOrder(record, brokerLabel, environment = "mock", { transitionRetry = false } = {}) {
   const payload = record.payload || {};
@@ -195,7 +155,7 @@ function formatExecutorError(title, error, record = null) {
       `🛑 **${title}**`,
       ...(payload ? [`**종목**: ${formatInstrumentLabel(payload)}`] : []),
       `**사유**: ${display(error?.message || error)}`,
-      ...(payload ? ["**주문**: 🔒 생성 안 됨"] : []),
+      ...(payload ? [error?.orderStatusUnknown ? "**주문**: ⚠️ 접수 여부 미확정 · 재전송 차단" : "**주문**: 🔒 생성 안 됨"] : []),
     ].join("\n"),
   };
 }
@@ -227,8 +187,6 @@ function formatBrokerStartup(service, botTag, detail, safety = "실계좌 차단
 
 module.exports = {
   formatBrokerStartup,
-  formatBuyApproval,
-  formatDailyJournal,
   formatDeferredOrder,
   formatDeferredVerification,
   formatExecutorError,

@@ -344,7 +344,7 @@ async function fakeFetch(url, options) {
   });
   assert.equal(await transientQueryClient.getDomesticAccountNumber(), "1234567890");
   assert.equal(transientQueryCount, 2);
-  for (const delayMessage of ["[2000](RC9002:모의투자 서비스가 지연되고 있습니다. 잠시후 재시도 바랍니다.)", "[2000](1:timeout)"]) {
+  for (const delayMessage of ["[2000](RC9002:모의투자 서비스가 지연되고 있습니다. 잠시후 재시도 바랍니다.)", "[2000](1:timeout)", "[2000](1:Timeover response)"]) {
     let queryCalls = 0;
     const delayed = new KiwoomClient({ appKey: "test", secretKey: "test", fetchImpl: async url => {
       if (url.endsWith("/oauth2/token")) return new Response(JSON.stringify({ token: "test", expires_dt: "20991231235959", return_code: 0 }));
@@ -390,6 +390,19 @@ async function fakeFetch(url, options) {
     (error) => error.orderStatusUnknown === true && /자동 재전송하지 않습니다/.test(error.message),
   );
   assert.equal(uncertainOrderCount, 1);
+  const actualTimeout = AbortSignal.timeout;
+  const timeouts = [];
+  try {
+    AbortSignal.timeout = ms => { timeouts.push(ms); return actualTimeout(ms); };
+    const mock = new KiwoomClient({ appKey: "test", secretKey: "test", environment: "mock", timeoutMs: 10000,
+      fetchImpl: async () => new Response(JSON.stringify({ return_code: 0 })) });
+    await mock.post("/api/us/acnt", { apiId: "ust21510" });
+    await mock.post("/api/us/ordr", { apiId: "ust20001", retryTransient: false });
+    const live = new KiwoomClient({ appKey: "test", secretKey: "test", environment: "live", timeoutMs: 5000,
+      fetchImpl: async () => new Response(JSON.stringify({ return_code: 0 })) });
+    await live.post("/api/us/ordr", { apiId: "ust20001", retryTransient: false });
+    assert.deepEqual(timeouts, [10000, 30000, 5000], "only mock write ACK deadline changes; quote/live deadlines stay intact");
+  } finally { AbortSignal.timeout = actualTimeout; }
 
   let expiringAuthCount = 0;
   const expiringClient = new KiwoomClient({
@@ -488,6 +501,13 @@ async function fakeFetch(url, options) {
     } else await assert.rejects(emptyClient.getUsOpenOrders(), /실패/);
   }
   assert.equal(datedReads, 1, "invalid dates must not fall back to today's query");
+  const historyClient = new KiwoomClient({ appKey: "test", secretKey: "test", environment: "live" });
+  historyClient.getUsAccountHistory = async () => ["Stop Market", "지정가", "35", "00", "UNKNOWN"].map(type => ({
+    ord_no: "1", stk_cd: "TEST", slby_tp_nm: "매도", ord_qty: "3", cntr_qty: "0", ord_remnq: "0", cntr_uv: "0",
+    frgn_trde_tp: type, stop_pric: "95", ord_uv: "110", ord_stat_nm: "무효주문" }));
+  const historyRows = await historyClient.getUsHistoricalExecutions({ date: "20261001" });
+  assert.deepEqual(historyRows.map(r => r.brokerOrderType), ["35", "00", "35", "00", "UNKNOWN"]);
+  assert(historyRows.every(r => r.rawStatus === "무효주문" && r.remainingQuantity === 0));
   console.log("kiwoom-client test OK");
 })().catch((error) => {
   console.error(error);

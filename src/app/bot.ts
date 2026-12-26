@@ -10,42 +10,27 @@ const {
 } = require("discord.js");
 const {
   formatBrokerStartup,
-  formatBuyApproval,
-  formatDailyJournal,
-  formatOrderStatus,
-  formatTradeJournal,
 } = require("../discord/order-discord");
 const {
   formatWebhookRecord,
 } = require("../discord/webhook-discord");
 const { safeAiError, runAgyModels, parseAgyJson, parseCodexJsonl, codexFallbackArgs, CODEX_FALLBACK_MODEL, fallbackModelChain, shouldFallbackToNextModel } = require("../ai/agy-runner");
-const { briefingPrompt, validateBriefing, completeBriefing } = require("../ai/briefing-output");
-const { createSepaService, signalAnalysisKey, handleSepaButton } = require("../research/sepa-analysis");
+const { briefingPrompt, validateBriefing, completeBriefing, fullBriefingPrompt, completeFullBriefing } = require("../ai/briefing-output");
+const { collectMarketBriefing } = require("../research/market-briefing");
 const { RESEARCH_HOSTS } = require("../research/public-evidence");
-const { signalCategory, signalCard, signalCardComponents, recentSignals, digestCards, performanceCards, sepaSnapshot, isSepaEligibleSignal, formatSepaCards, marketDate } = require("../discord/us-signal-cards");
+const { signalCategory, signalCard, signalCardComponents, recentSignals, performanceCards } = require("../discord/us-signal-cards");
 const { SIGNAL_CHANNELS, SIGNAL_MARKETS, signalMarket, marketChannelName, matchesSignalChannel } = require("../signals/signal-market");
 const { createWebhookService, loadOrCreateWebhookToken } = require("../signals/webhook-server");
 const { readAccountHealth } = require("../executor/account-health");
 const { recordAlertReceipt, confirmAlert, applyAlertSnapshot, alertEvidenceSummary } = require("../signals/alert-evidence");
-const { SignalReviewBatcher, buildSignalReviewTopic } = require("../ai/signal-review");
+const { createAiQueue } = require("../ai/work-queue");
 const { TradeController } = require("../trading/trade-controller");
 const { policyFingerprint, recordForwardStudy } = require("../trading/policy-study");
 const SIGNAL_POLICY_HASH = policyFingerprint();
-const { OrderTracker } = require("../trading/order-tracker");
 const { KiwoomClient } = require("../brokers/kiwoom-client");
-const {
-  isUsRegularSession,
-  shouldDeferUsEntry,
-  submitPaperOrder,
-  trackPaperOrder,
-  submitPaperTestOrder,
-  trackPaperTestOrder,
-  usSessionClock,
-} = require("../trading/paper-order-executor");
-const { calculatePositionSize, calculateWebhookPositionPreview, inferPositionProfitable } = require("../trading/position-sizer");
 const { loadRecentResearch } = require("../research/recent-research");
-const { collectTelegramDay, previousDate } = require("../research/telegram-collector");
-const { createBuyApproval, findBuyApproval, parseBuyApprovalCommand } = require("../executor/buy-approval");
+const { collectTelegramDay, previousDate, reportTelegramCollectionError } = require("../research/telegram-collector");
+const { parseBuyApprovalCommand } = require("../executor/buy-approval");
 const { enrichInstrumentNames, formatInstrumentLabel } = require("../research/instrument-names");
 const {
   formatStockBriefingContext,
@@ -56,13 +41,13 @@ const {
   formatInvestorPortfolioMessage,
   formatInvestorPortfolioMessages,
   formatManager13fContexts,
-  formatMyPortfolioMessage,
   loadManager13fFilings,
   loadManager13fContexts,
   shouldRefreshInvestorPortfolio,
 } = require("../research/investor-portfolio");
 const {
   isAccountExecutorRequest,
+  liveActivationNotice,
   isHelpRequest,
   isResetRequest,
   isGroupDiscussionRequest,
@@ -80,13 +65,12 @@ const SHARED_TRADING_CONTEXT = fs.readFileSync(fs.existsSync(privateContext)
   ? privateContext : path.join(ROOT, "docs", "shared-trading-context.example.md"), "utf8").trim();
 const STATE_FILE = path.join(ROOT, "state.json");
 const CHAT_DIR = path.join(ROOT, ".codex-chat");
-const KIWOOM_ORDER_STATE_FILE = path.join(ROOT, "kiwoom-orders.json");
 const OWNER_ID = process.env.DISCORD_OWNER_ID;
 const AGY_BIN = process.env.AGY_BIN || "agy";
 const CODEX_BIN = process.env.CODEX_BIN || "codex";
-const AGY_MODEL = process.env.AGY_MODEL || "Gemini 3.8 Flash (Medium)";
+const AGY_MODEL = process.env.AGY_MODEL || "Gemini Carbon (Medium)";
 const AGY_FALLBACK_MODELS = (process.env.AGY_FALLBACK_MODELS
-  || "Claude Opus 4.6 (Thinking)")
+  || "Claude Opus 5.5 (Medium)")
   .split(",")
   .map((value) => value.trim())
   .filter(Boolean);
@@ -116,20 +100,15 @@ const INVESTOR_PORTFOLIO_PEOPLE = [
   "스탠리 드러켄밀러", "워런 버핏", "캐시 우드", "마이클 버리", "조지 소로스",
   "레오폴드 아셴브레너", "피터 틸", "피터 린치", "낸시 펠로시", "도널드 트럼프",
 ];
-const MY_PORTFOLIO_CHANNEL = process.env.MY_PORTFOLIO_CHANNEL || "내-포트폴리오";
-const MY_PORTFOLIO_SYNC_MINUTES = Number(process.env.MY_PORTFOLIO_SYNC_MINUTES || 10);
 const WEBHOOK_ENABLED = process.env.WEBHOOK_ENABLED === "true";
 const WEBHOOK_HOST = process.env.WEBHOOK_HOST || "127.0.0.1";
 const WEBHOOK_PORT = Number(process.env.WEBHOOK_PORT || 8787);
 const WEBHOOK_LOG_FILE = process.env.WEBHOOK_LOG_FILE || "webhook-events.jsonl";
 const WEBHOOK_SIGNAL_CHANNEL = process.env.WEBHOOK_SIGNAL_CHANNEL || "매매신호";
 const WEBHOOK_SYSTEM_CHANNEL = process.env.WEBHOOK_SYSTEM_CHANNEL || "시스템상태";
-const ORDER_APPROVAL_CHANNEL = process.env.ORDER_APPROVAL_CHANNEL || "주문승인";
-const ORDER_EXECUTION_CHANNEL = process.env.ORDER_EXECUTION_CHANNEL || "체결로그";
 const WATCHLIST_CHANNEL = process.env.WATCHLIST_CHANNEL || "관심종목";
 const ALERTS_CHANNEL = process.env.ALERTS_CHANNEL || "알람설정";
 const EARNINGS_CALENDAR_CHANNEL = process.env.EARNINGS_CALENDAR_CHANNEL || "어닝-캘린더";
-const JOURNAL_CHANNEL = process.env.JOURNAL_CHANNEL || "매매일지";
 const TRADINGVIEW_WATCHLIST_URL = process.env.TRADINGVIEW_WATCHLIST_URL || "";
 const TRADINGVIEW_ALERT_WATCHLIST_URL = process.env.TRADINGVIEW_ALERT_WATCHLIST_URL || "";
 const WATCHLIST_SYNC_TIME = process.env.WATCHLIST_SYNC_TIME || "08:15";
@@ -141,28 +120,13 @@ const CONFIGURED_WATCHLIST = (process.env.WATCHLIST_SYMBOLS || "")
   .map((value) => value.trim())
   .filter(Boolean);
 const CONFIGURED_ALERTS = parseConfiguredAlerts(process.env.ALERT_SYMBOLS || process.env.WATCHLIST_SYMBOLS || "");
-const AI_SIGNAL_REVIEW_ENABLED = process.env.AI_SIGNAL_REVIEW_ENABLED === "true";
-const AI_SIGNAL_REVIEW_CHANNEL = process.env.AI_SIGNAL_REVIEW_CHANNEL || "종목-토론";
-const AI_SIGNAL_REVIEW_BATCH_MS = Number(process.env.AI_SIGNAL_REVIEW_BATCH_MS || 5_000);
-const AI_SIGNAL_REVIEW_MAX_BATCH = Number(process.env.AI_SIGNAL_REVIEW_MAX_BATCH || 10);
 const TRADING_MODE = process.env.TRADING_MODE || "SHADOW";
-const ACCOUNT_NEUTRAL_SIGNAL_SERVER = process.env.ACCOUNT_NEUTRAL_SIGNAL_SERVER === "true";
-const MAX_OPEN_POSITIONS = Number(process.env.MAX_OPEN_POSITIONS || 5);
 const TRADING_STATE_FILE = process.env.TRADING_STATE_FILE || "trading-state.json";
 const TRADING_DECISION_LOG_FILE = process.env.TRADING_DECISION_LOG_FILE || "trading-decisions.jsonl";
 const KIWOOM_ENABLED = process.env.KIWOOM_ENABLED === "true";
 const KIWOOM_ENV = process.env.KIWOOM_ENV || "mock";
 const KIWOOM_TIMEOUT_MS = Number(process.env.KIWOOM_TIMEOUT_MS || 5000);
-const PARTIAL_EXIT_1_RATIO = Number(process.env.PARTIAL_EXIT_1_RATIO || 0.25);
-const PARTIAL_EXIT_2_RATIO = Number(process.env.PARTIAL_EXIT_2_RATIO || 0.5);
-const BUY_APPROVAL_REQUIRED = process.env.BUY_APPROVAL_REQUIRED === "true";
-const EARLY_ENTRY_APPROVAL_ENABLED = process.env.EARLY_ENTRY_APPROVAL_ENABLED === "true";
-const BUY_APPROVAL_TTL_MINUTES = Number(process.env.BUY_APPROVAL_TTL_MINUTES || 15);
-const PAPER_ORDER_TEST_ENABLED = process.env.PAPER_ORDER_TEST_ENABLED === "true";
-const PAPER_ORDER_TEST_SYMBOL = process.env.PAPER_ORDER_TEST_SYMBOL || "005930";
-const PAPER_ORDER_TEST_LOCK_FILE = path.resolve(ROOT, process.env.PAPER_ORDER_TEST_LOCK_FILE || ".paper-order-test-lock.json");
-const US_EXCHANGES = new Set(["NASDAQ", "NYSE", "AMEX", "NYSEARCA", "ARCA", "ND", "NY", "NA"]);
-const DEFERRED_US_ENTRY_MAX_AGE_MS = 5 * 24 * 60 * 60 * 1000;
+const US_EXCHANGES = new Set(["NASDAQ", "NYSE", "AMEX", "NYSEARCA", "ARCA", "ND", "NY", "NA", "BATS"]);
 const DISCORD_IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif"]);
 const MAX_DISCORD_IMAGES = 4;
 const MAX_DISCORD_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -213,18 +177,14 @@ const PERSONAS = [
 let state: any = loadState();
 let stateBaseline: any = structuredClone(state);
 // Two bounded lanes: background research cannot block interactive conversations.
-const aiQueues = { interactive: Promise.resolve(), background: Promise.resolve() };
+const aiQueues = { interactive: createAiQueue(), background: createAiQueue() };
 let briefingInProgress = false;
 let telegramCollectionInProgress = false;
 let investorPortfolioRefreshInProgress = false;
 let webhookService = null;
-let signalReviewBatcher = null;
 let tradingController = null;
 let overseasKiwoomClient = null;
 let domesticKiwoomClient = null;
-let usAccountCache = null;
-let domesticAccountCache = null;
-const orderTracker = new OrderTracker(KIWOOM_ORDER_STATE_FILE);
 const clients = new Map();
 const botRelayCount = new Map();
 const groupDiscussionChannels = new Set();
@@ -241,24 +201,21 @@ const DEFAULT_PERSONA_BY_CHANNEL = {
 
 function loadState() {
   if (!fs.existsSync(STATE_FILE)) return {
-    sessions: {}, scheduledRuns: {}, reviewedResearch: {}, telegramRuns: {}, usSignalReports: {}, sepaResearch: {}, sepaAnalyses: {},
+    sessions: {}, scheduledRuns: {}, reviewedResearch: {}, telegramRuns: {}, usSignalReports: {},
     investorPortfolioContext: "", investorPortfolioUpdatedAt: "", investorPortfolioSourceMtime: 0,
     investorPortfolioAnnouncedAt: "", investorPortfolioMessageId: "", investorPortfolioMessageIds: [], investorPortfolioDisplayContext: "", duquesne13fContext: "", duquesne13fUpdatedAt: "",
     muniPortfolioContext: "", muniPortfolioUpdatedAt: "", muniPortfolioMessageId: "",
     institutionPortfolioContext: "", institutionPortfolioUpdatedAt: "", institutionPortfolioMessageId: "", institutionPortfolioMessageIds: [],
-    myPortfolioMessageId: "", myPortfolioUpdatedAt: "",
     watchlist: {}, watchlistMessageId: "", watchlistMessageIds: [], watchlistSyncRuns: {},
     alertRegistry: {}, alertEvidence: {}, alertRegistryMessageIds: [], alertRegistrySyncRuns: {}, alertRegistryUpdatedAt: "",
     earningsCalendarMessageIds: [], earningsCalendarUpdatedAt: "",
-    dailyJournals: {}, journaledOrders: {}, buyApprovals: {}, scheduledPaperExits: {}, deferredUsEntries: {},
   };
   try {
     const parsed = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
     return {
+      ...parsed, // Preserve historical data for removed features; never execute it.
       sessions: parsed.sessions || {},
       usSignalReports: parsed.usSignalReports || {},
-      sepaResearch: parsed.sepaResearch || {},
-      sepaAnalyses: parsed.sepaAnalyses || {},
       scheduledRuns: parsed.scheduledRuns || {},
       reviewedResearch: parsed.reviewedResearch || {},
       telegramRuns: parsed.telegramRuns || {},
@@ -278,8 +235,6 @@ function loadState() {
       institutionPortfolioUpdatedAt: parsed.institutionPortfolioUpdatedAt || "",
       institutionPortfolioMessageId: parsed.institutionPortfolioMessageId || "",
       institutionPortfolioMessageIds: parsed.institutionPortfolioMessageIds || (parsed.institutionPortfolioMessageId ? [parsed.institutionPortfolioMessageId] : []),
-      myPortfolioMessageId: parsed.myPortfolioMessageId || "",
-      myPortfolioUpdatedAt: parsed.myPortfolioUpdatedAt || "",
       watchlist: parsed.watchlist || {},
       watchlistMessageId: parsed.watchlistMessageId || "",
       watchlistMessageIds: parsed.watchlistMessageIds || (parsed.watchlistMessageId ? [parsed.watchlistMessageId] : []),
@@ -291,11 +246,6 @@ function loadState() {
       alertRegistryUpdatedAt: parsed.alertRegistryUpdatedAt || "",
       earningsCalendarMessageIds: parsed.earningsCalendarMessageIds || [],
       earningsCalendarUpdatedAt: parsed.earningsCalendarUpdatedAt || "",
-      dailyJournals: parsed.dailyJournals || {},
-      journaledOrders: parsed.journaledOrders || {},
-      buyApprovals: parsed.buyApprovals || {},
-      scheduledPaperExits: parsed.scheduledPaperExits || {},
-      deferredUsEntries: parsed.deferredUsEntries || {},
     };
   } catch {
     throw new Error("state.json을 읽을 수 없습니다. 파일을 복구하거나 삭제한 뒤 다시 시작하세요.");
@@ -319,6 +269,10 @@ function saveState() {
 }
 
 function personaPrompt(persona, question, allowPeerMentions = true) {
+  if(question.startsWith("종합 시장 브리핑입니다.")) return [
+    `당신은 공개된 투자 원칙을 적용하는 시장 분석 AI입니다. 주요 관점: ${persona.lens}. 판단 방식: ${persona.method}`,
+    question,
+  ].join("\n");
   const peerMentions = allowPeerMentions
     ? PERSONAS
         .filter((peer) => peer.id !== persona.id && clients.get(peer.id)?.user)
@@ -340,6 +294,7 @@ function personaPrompt(persona, question, allowPeerMentions = true) {
     "실제 인물의 현재 보유 종목, 발언 또는 확신을 꾸며내지 마세요. 개인화된 매수·매도 지시 대신 분석 근거, 반대 근거, 무효화 조건과 위험을 제시하세요.",
     "포트폴리오 요약에 종목이 없다는 사실만으로 미보유라고 단정하지 마세요. 전체 공시인지 일부 공개 언급인지 먼저 구분하고, 공개 근거가 부족하면 '보유하지 않는다'가 아니라 '공개 자료로 확인되지 않는다'고 답하세요.",
     "실시간 정보 확인에는 웹 검색을 사용하세요. 셸 명령, 로컬 파일 읽기·쓰기, 코드 수정 도구는 사용하지 말고 대화 답변만 작성하세요.",
+    "이 AI 대화는 실계좌 활성화·정책 변경·주문 승인 기능이 없습니다. '확인하면 잠금을 해제하겠다', '시작했다'처럼 실행을 약속하거나 주장하지 마세요. 계좌별 실행기 상태 증거 없이 활성 여부·현금·예산을 가정하지 마세요. 선택형 실계좌 정책과 기존 정책의 비율을 섞지 마세요.",
     "다른 AI의 발언이 전달되면 무조건 동의하지 말고 자신의 관점에서 검토하세요.",
     `<shared-trading-context>\n${SHARED_TRADING_CONTEXT}\n</shared-trading-context>`,
     state.investorPortfolioContext
@@ -367,10 +322,12 @@ function duquesne13fEvidence(persona, question) {
   return `<duquesne-13f-full-evidence>\n${state.duquesne13fContext}\n</duquesne-13f-full-evidence>`;
 }
 
-function enqueueAi<T>(work: () => Promise<T>, lane: "interactive"|"background" = "interactive"): Promise<T> {
-  const next = aiQueues[lane].then(work, work);
-  aiQueues[lane] = next.then(() => {}, () => {});
-  return next;
+function enqueueAi<T>(work: () => Promise<T>, lane: "interactive"|"background" = "interactive", priority=2): Promise<T> {
+  const queuedAt=Date.now();
+  return aiQueues[lane](()=>{
+    console.info("AI 작업 시작:",JSON.stringify({lane,priority,waitMs:Date.now()-queuedAt}));
+    return work();
+  },priority);
 }
 
 function conversationVersion(channelId) {
@@ -395,12 +352,12 @@ function stopConversation(channelId) {
   return stopped;
 }
 
-function runAi(persona, prompt, imagePaths = [], channelId = "global", expectedVersion = conversationVersion(channelId), profile = DEFAULT_AI_PROFILE, allowPeerMentions = true): Promise<string> {
+function runAi(persona, prompt, imagePaths = [], channelId = "global", expectedVersion = conversationVersion(channelId), profile = DEFAULT_AI_PROFILE, allowPeerMentions = true, priority=2): Promise<string> {
   return enqueueAi(async () => {
     if (expectedVersion !== conversationVersion(channelId)) throw stoppedConversationError();
     fs.mkdirSync(CHAT_DIR, { recursive: true });
     return invokeAi(persona, null, personaPrompt(persona, prompt, allowPeerMentions), imagePaths, "", channelId, expectedVersion, profile);
-  }, allowPeerMentions ? "interactive" : "background");
+  }, allowPeerMentions ? "interactive" : "background",priority);
 }
 
 function agyArgs(profile: { model: string } = DEFAULT_AI_PROFILE, prompt, imagePaths = [], timeoutMs = AI_TIMEOUT_MS) {
@@ -411,8 +368,10 @@ function agyArgs(profile: { model: string } = DEFAULT_AI_PROFILE, prompt, imageP
     "--model", profile.model,
     "--mode", "plan",
     "--disable-slash-commands",
-    "--output-format", "json",
-    "--print-timeout", `${Math.ceil(timeoutMs / 1000)}s`,
+    "--log-file", "/dev/stderr",
+    "--output-format", "stream-json",
+    // Give the CLI time to emit its terminal error before the hard process deadline.
+    "--print-timeout", `${Math.max(1, Math.floor((timeoutMs - 10000) / 1000))}s`,
     "--print", `${prompt}${imageRefs}`,
   ];
 }
@@ -425,9 +384,10 @@ function invokeAi(persona, sessionId, prompt, imagePaths, key, channelId, expect
   return invokeAgyModel(persona, prompt, imagePaths, channelId, expectedVersion, modelChain(profile), 0);
 }
 
-function invokeAgyModel(persona, prompt, imagePaths, channelId, expectedVersion, models, modelIndex, timeoutMs = AI_TIMEOUT_MS, signal = undefined, totalTimeoutMs = AI_TIMEOUT_MS): Promise<string> {
+const unavailableAiModels = new Map();
+function invokeAgyModel(persona, prompt, imagePaths, channelId, expectedVersion, models, modelIndex, timeoutMs = AI_TIMEOUT_MS, signal = undefined, totalTimeoutMs = AI_TIMEOUT_MS * 2): Promise<string> {
   return runAgyModels({
-    models:models.slice(modelIndex), timeoutMs, signal, totalTimeoutMs,
+    models:models.slice(modelIndex), timeoutMs, signal, totalTimeoutMs, unavailableUntil:unavailableAiModels,
     launch:(model,attemptMs)=>{
       if(model!==CODEX_FALLBACK_MODEL) return spawn(AGY_BIN, agyArgs({model},prompt,imagePaths,attemptMs), {cwd:CHAT_DIR,env:aiEnvironment(),stdio:["ignore","pipe","pipe"]});
       const child=spawn(CODEX_BIN,codexFallbackArgs(imagePaths),{cwd:CHAT_DIR,env:aiEnvironment(),stdio:["pipe","pipe","pipe"]});
@@ -439,6 +399,7 @@ function invokeAgyModel(persona, prompt, imagePaths, channelId, expectedVersion,
     isStopped:()=>expectedVersion!==conversationVersion(channelId),
     onStart:child=>{const active=activeAiChildren.get(channelId)||new Set();active.add(child);activeAiChildren.set(channelId,active);},
     onFinish:child=>{const active=activeAiChildren.get(channelId);active?.delete(child);if(!active?.size)activeAiChildren.delete(channelId);},
+    onAttempt:attempt=>console.info("AI 모델 처리:",JSON.stringify(attempt)),
   });
 }
 
@@ -740,7 +701,7 @@ async function currentQuoteContext(text, instruments = findWatchlistInstruments(
         const quote = await getDomesticKiwoomClient().getDomesticQuote({ symbol: instrument.ticker });
         return quoteDetails({ ...quote, name: quote.name || instrument.name }, "KRW");
       }
-      const exchange = { NASDAQ: "ND", NYSE: "NY", AMEX: "NA" }[instrument.exchange];
+      const exchange = { NASDAQ: "ND", NYSE: "NY", AMEX: "NA", ARCA: "NA", NYSEARCA: "NA", BATS: "NA" }[instrument.exchange];
       if (!exchange) return `${instrument.name || instrument.ticker} (${instrument.ticker}): 키움 시세 미지원 거래소 ${instrument.exchange}`;
       const quote = await getOverseasKiwoomClient().getUsQuote({ exchange, symbol: instrument.ticker });
       return quoteDetails({ ...quote, name: quote.name || instrument.name }, "USD");
@@ -773,6 +734,10 @@ async function runGroupDiscussion(message, topic, {
   participants = PERSONAS,
   aiProfile = DEFAULT_AI_PROFILE,
   allowPeerMentions = undefined,
+  briefingContext = "",
+  briefingFacts = [],
+  briefingEvidence = undefined,
+  briefingNotes = "",
 }: {
   includeResearch?: boolean;
   includeResearchImages?: boolean;
@@ -781,6 +746,10 @@ async function runGroupDiscussion(message, topic, {
   participants?: any[];
   aiProfile?: any;
   allowPeerMentions?: boolean;
+  briefingContext?: string;
+  briefingFacts?: any[];
+  briefingEvidence?: any[];
+  briefingNotes?: string;
 } = {}) {
   const isBriefing = message.channel?.name === AUTO_BRIEFING_CHANNEL;
   const effectiveAllowPeerMentions = allowPeerMentions ?? !isBriefing;
@@ -795,6 +764,7 @@ async function runGroupDiscussion(message, topic, {
   }
   const researchImages = includeResearchImages ? research.images : [];
   const researchContext = research.context ? `\n\n${research.context}` : "";
+  const providedContext = [briefingContext,marketContext,researchContext].filter(Boolean).join("\n\n");
   const statements = [];
   for (let index = 0; index < participants.length; index += 1) {
     if (version !== conversationVersion(message.channel.id)) break;
@@ -809,36 +779,59 @@ async function runGroupDiscussion(message, topic, {
       : "";
 
     try {
-      const answer = await withTyping(
+      let sourceOnly = false;
+      const generate = prompt => withTyping(
         channel,
         () => runAi(
           persona,
-          isBriefing
-            ? briefingPrompt(`${topic}${marketContext ? `\n\n${marketContext}` : ""}${researchContext}`)
-            : `공동 토론 주제: ${topic}${marketContext ? `\n\n${marketContext}` : ""}${researchContext}${prior}${closing}`,
+          sourceOnly ? "모든 도구 호출·웹 검색·로컬 파일·터미널 사용 금지. 제공된 자료만으로 작성하세요.\n"+prompt : prompt,
           index === 0 ? researchImages : [],
           message.channel.id,
           version,
           aiProfile,
           effectiveAllowPeerMentions,
+          isBriefing ? 0 : 2,
         ),
       );
+      let answer;
+      try {
+        answer = await generate(isBriefing
+          ? (briefingEvidence ? fullBriefingPrompt(briefingFacts,topic,providedContext) : briefingPrompt(`${topic}\n\n제공 자료:\n${providedContext}`))
+          : `공동 토론 주제: ${topic}${marketContext ? `\n\n${marketContext}` : ""}${researchContext}${prior}${closing}`);
+      } catch(error) {
+        if(!isBriefing || !briefingEvidence || !briefingFacts.length || error.permissionScope!=="TOOL") throw error;
+        // Do not retry the denied operation or reuse its unverified answer. Summarize evidence already supplied.
+        sourceOnly = true;
+        console.warn("브리핑 추가 도구 거부 · 서버 제공 자료만으로 한 번 작성");
+        answer = await generate(fullBriefingPrompt(briefingFacts,topic,providedContext,true));
+      }
       let publishedAnswer = answer.trim();
       if (isBriefing) {
-        publishedAnswer = await completeBriefing(publishedAnswer,{
-          context:`${marketContext || ""}${researchContext}`,
-          rewrite:prompt=>runAi(persona,prompt,[],message.channel.id,version,aiProfile,false),
+        publishedAnswer = briefingEvidence ? await completeFullBriefing(publishedAnswer,{
+          facts:briefingFacts,evidence:briefingEvidence,context:providedContext,topic,
+          rewrite:generate,
+          ...(sourceOnly ? {fetchSources:async()=>[]} : {}),
+          onValidation:event=>console.warn("브리핑 검증:",JSON.stringify(event)),
+        }) : await completeBriefing(publishedAnswer,{
+          context:providedContext,
+          suppliedFacts:briefingFacts,
+          rewrite:prompt=>runAi(persona,prompt,[],message.channel.id,version,aiProfile,false,0),
+          onValidation:event=>console.warn("브리핑 검증:",JSON.stringify(event)),
         });
       }
       if (!publishedAnswer) throw new Error("브리핑 본문이 비어 있습니다.");
+      if(sourceOnly) publishedAnswer += "\n\n※ 추가 조사는 완료하지 못해 서버가 확보한 자료를 기준으로 작성했습니다.";
+      if(isBriefing && briefingNotes) publishedAnswer += "\n\n"+briefingNotes;
       await sendChunks(channel, publishedAnswer, isBriefing ? {parse:[]} : null);
       statements.push({ name: persona.name, text: publishedAnswer });
       lastResponderByChannel.set(message.channel.id, persona.id);
     } catch (error) {
       if (error.code === "AI_STOPPED") break;
-      console.error(`[group-discussion:${persona.id}]`, safeAiError(error));
-      await channel.send(error.code==="AI_PERMISSION_DENIED" ? "AI의 공개 자료 조회가 권한 설정으로 차단됐습니다. 실제 웹 읽기 권한을 확인해야 합니다."
-        : isBriefing ? "브리핑 작성·검증에 실패했습니다. 검증되지 않은 본문은 게시하지 않습니다." : safeAiError(error));
+      console.error(`[group-discussion:${persona.id}]`, error.code==="BRIEFING_VALIDATION" ? error.message : safeAiError(error));
+      await channel.send(error.code==="AI_PERMISSION_DENIED" ? (error.permissionScope==="TOOL" ? "AI의 도구 실행이 제한됐고, 제공 자료만으로 브리핑을 완성하는 데도 실패했습니다." : "AI 제공 서비스의 인증·접근이 거부됐습니다. 로그인·서비스 권한 확인이 필요합니다.")
+        : isBriefing ? (error.code==="BRIEFING_VALIDATION"
+          ? "AI 해설의 수치·출처 검증을 통과하지 못했습니다. 해설은 게시하지 않고 서버에서 확인한 자료만 아래에 표시합니다."
+          : "AI 해설을 완성하지 못했습니다. 서버에서 확인한 자료만 아래에 표시합니다.") : safeAiError(error));
     }
     if (!client?.isReady()) break;
   }
@@ -878,16 +871,6 @@ function zonedClock(now = new Date(), timeZone = AUTO_BRIEFING_TIMEZONE) {
   };
 }
 
-function scheduledPaperExitPhase(entry, now = new Date()) {
-  const dueAt = Date.parse(entry.dueAt);
-  const expiresAt = Date.parse(entry.expiresAt);
-  if (!Number.isFinite(dueAt) || !Number.isFinite(expiresAt) || expiresAt <= dueAt) return "INVALID";
-  if (entry.status !== "SCHEDULED") return entry.status;
-  if (now.getTime() < dueAt) return "WAITING";
-  if (now.getTime() >= expiresAt) return "EXPIRED";
-  return "DUE";
-}
-
 function scheduledTopic(time) {
   if (time === "08:30") return "장전 브리핑: 밤사이 미국 주요 지수·업종, 미국 10년물 금리, 달러인덱스·원달러·유가·VIX, 주요 뉴스와 오늘 한국 시장의 기회·위험을 최신 자료로 확인하세요. 앞으로 5거래일의 경제지표·중앙은행·실적 등 주요 이벤트도 날짜와 시간대로 정리하세요.";
   if (time === "15:40") return "국내장 마감 복기: 코스피·코스닥 종가와 등락, 거래대금, 외국인·기관 수급, 원달러, 아시아 주요 지수, 주도 업종·종목과 뉴스를 최신 자료로 확인하세요. 다음 5거래일의 경제지표·중앙은행·실적 등 주요 이벤트와 다음 거래일 위험도 날짜와 시간대로 정리하세요.";
@@ -895,30 +878,26 @@ function scheduledTopic(time) {
   return "현재 시점 자동 시장 브리핑: 최신 시장 자료와 뉴스를 확인하고 기회, 반대 근거, 핵심 위험을 정리하세요.";
 }
 
-function formatDomesticCloseSnapshot(snapshot, usdExchangeRate) {
+function formatDomesticCloseSnapshot(snapshot) {
   const signed = (value) => `${value > 0 ? "+" : ""}${value.toLocaleString("ko-KR")}`;
   const lines = snapshot.markets.map((market) => [
     `${market.name} ${market.index.toLocaleString("ko-KR")} (${signed(market.change)}, ${signed(market.changeRate)}%)`,
     `거래대금 ${(market.turnoverMillionKrw / 1_000_000).toLocaleString("ko-KR", { maximumFractionDigits: 2 })}조원`,
     `개인 ${signed(market.individualNetBuyBillionKrw)}억원 / 외국인 ${signed(market.foreignNetBuyBillionKrw)}억원 / 기관 ${signed(market.institutionNetBuyBillionKrw)}억원`,
   ].join(" / "));
-  if (Number.isFinite(usdExchangeRate)) lines.push(`원·달러 키움 계좌 환산환율 ${usdExchangeRate.toLocaleString("ko-KR")}원/USD`);
   return [`기준일 ${snapshot.date}`, ...lines].join("\n");
 }
 
 async function domesticCloseContext(clock) {
-  const [marketResult, cashResult] = await Promise.allSettled([
+  const [marketResult] = await Promise.allSettled([
     getDomesticKiwoomClient().getDomesticMarketClose({ date: clock.date.replaceAll("-", "") }),
-    getOverseasKiwoomClient().getUsCash(),
   ]);
   if (marketResult.status === "fulfilled") {
-    const snapshot = formatDomesticCloseSnapshot(
-      marketResult.value,
-      cashResult.status === "fulfilled" ? cashResult.value.usdExchangeRate : null,
-    );
+    const snapshot = formatDomesticCloseSnapshot(marketResult.value);
     return {
       prompt: `키움 REST에서 먼저 조회한 국내장 마감 스냅샷입니다. 아래 수치는 다시 추정하지 말고 브리핑의 기준값으로 사용하세요.\n${snapshot}\n그 밖의 아시아 지수·업종·뉴스·일정은 실시간 웹 검색으로 보완하고 각 수치의 확인 시각과 출처를 밝히세요.`,
-      fallback: `📊 **${clock.date} 국내장 마감 수치**\n${snapshot}\n\nAI 해설은 지연됐지만 확인된 마감 수치는 먼저 게시합니다.`,
+      facts: snapshot.split("\n").filter(line=>line.length>=20&&line.length<=400).map(line=>({text:line,quote:line,url:"provided-context",asOf:clock.date})),
+      fallback: `📊 **${clock.date} 국내장 마감 수치**\n${snapshot}\n\n아래는 수집 자료 요약이며 완성된 AI 브리핑은 아닙니다.`,
     };
   }
   return {
@@ -956,15 +935,17 @@ async function usMarketContext(clock) {
   }
   const snapshot = quotes.length ? formatUsMarketSnapshot(quotes) : "조회 성공한 미국 시장 ETF가 없습니다.";
   const failureText = failures.length ? `\n조회 실패: ${failures.join(" / ")}` : "";
+  const capturedAt = new Date().toISOString();
   return {
-    prompt: `키움 REST에서 먼저 조회한 미국 시장 ETF 스냅샷입니다 (${new Date().toISOString()}). 지수·선물 자체가 아닌 방향 확인용 ETF이므로 그렇게 명시하세요.\n${snapshot}${failureText}\n정확한 S&P500·나스닥 선물, 미국 2년·10년물 금리, 달러인덱스, 유가와 VIX는 최신 웹 검색으로 별도 확인하고 출처와 확인 시각을 밝히세요. 찾지 못한 항목 때문에 브리핑 전체를 생략하지 마세요.`,
-    fallback: `📊 **${clock.time} 미국 시장 확인 스냅샷**\n${snapshot}${failureText}\n\nAI 해설은 지연됐지만 키움에서 확인한 ETF 시세는 먼저 게시합니다. 선물·금리·달러·유가·VIX와 동일한 상품은 아닙니다.`,
+    prompt: `키움 REST에서 먼저 조회한 미국 시장 ETF 스냅샷입니다 (${capturedAt}). 지수·선물 자체가 아닌 방향 확인용 ETF이므로 그렇게 명시하세요.\n${snapshot}${failureText}\n정확한 S&P500·나스닥 선물, 미국 2년·10년물 금리, 달러인덱스, 유가와 VIX는 최신 웹 검색으로 별도 확인하고 출처와 확인 시각을 밝히세요. 찾지 못한 항목 때문에 브리핑 전체를 생략하지 마세요.`,
+    facts: quotes.map(item=>{const line=formatUsMarketSnapshot([item]);return {text:line,quote:line,url:"provided-context",asOf:capturedAt};}),
+    fallback: `📊 **${clock.time} 미국 시장 확인 스냅샷**\n${snapshot}${failureText}\n\n아래는 수집 자료 요약이며 완성된 AI 브리핑은 아닙니다. ETF는 선물·금리·달러·유가·VIX와 동일한 상품은 아닙니다.`,
   };
 }
 
 function morningBriefingSources(marketPrompt, filings) {
   return [
-    "아래 번호는 참고자료 묶음입니다. 최종 출력은 브리핑 전용의 사실·해석·반대 근거·결론 순서를 따르세요.",
+    "아래 번호는 최종 브리핑의 네 장 구성입니다. 각 장의 사실·해석을 연결하고 마지막에 반대 근거와 결론을 정리하세요.",
     "1. 최근 지표", marketPrompt, filings, "4. 뉴스·거시환경",
     "최신 웹 검색으로 금리·환율·유가·VIX·수급·주요 뉴스와 향후 5거래일 일정을 확인하세요.",
     "공시는 참고자료일 뿐이며 공시나 뉴스만으로 자동 주문을 제안하거나 실행 조건으로 해석하지 마세요.",
@@ -974,9 +955,18 @@ function morningBriefingSources(marketPrompt, filings) {
 }
 
 async function briefingSourceContext(clock) {
-  if (clock.time === "15:40") return domesticCloseContext(clock);
-  const market = await usMarketContext(clock);
-  if (clock.time !== "08:30") return market;
+  const [market,publicData] = await Promise.all([
+    clock.time === "15:40" ? domesticCloseContext(clock) : usMarketContext(clock),
+    collectMarketBriefing(clock),
+  ]);
+  const result = {
+    prompt:[market.prompt,publicData.prompt].join("\n\n"),
+    facts:[...publicData.facts,...(market.facts||[])],evidence:publicData.evidence,
+    fallback:[market.fallback, publicData.facts.length ? "공개 자료 확인 결과\n"+publicData.facts.map(f=>`${f.text}\n[출처](<${f.url}>)`).join("\n\n") : "공개 자료 선조회에서 확인한 사실이 없습니다.",
+      publicData.missing.length ? "미확인 항목 (자료 없음으로 단정하지 않음): "+publicData.missing.join(" / ") : ""].filter(Boolean).join("\n\n"),
+    notes:publicData.missing.length?"자료 조회 범위·미확인 항목 (AI 추가 조사와 별도): "+publicData.missing.join(" / "):"",
+  };
+  if(publicData.missing.length) result.prompt+="\n조회 범위·누락: "+publicData.missing.join(" / ");
   let filings;
   try {
     filings = formatStockBriefingContext(await loadStockBriefingImportantFilings());
@@ -990,8 +980,8 @@ async function briefingSourceContext(clock) {
     ].join("\n");
   }
   return {
-    prompt: morningBriefingSources(market.prompt, filings),
-    fallback: market.fallback,
+    ...result,
+    prompt: morningBriefingSources(result.prompt, filings),
   };
 }
 
@@ -1092,14 +1082,14 @@ function formatInstrumentGroups(items) {
 
 function formatAlertRegistry(items, updatedAt = new Date()) {
   const clock = zonedClock(updatedAt, ALERTS_SYNC_TIMEZONE);
-  const evidence = alertEvidenceSummary(items, state.alertEvidence, updatedAt, ["240"]);
+  const evidence = alertEvidenceSummary(items, state.alertEvidence, updatedAt, ["1D"]);
   return [
     `🔔 **TradingView 알람 설정 대상 (${items.length}종목)**`,
     `목표 ${items.length}개 · 최근 7일 내 활성 확인 ${evidence.verified}개 · 수신 이력 ${evidence.received}개\n확인 필요 ${items.length - evidence.verified}개 (무신호가 곧 장애라는 뜻은 아닙니다.)`,
     "**공통 조건**",
     "- 지표: 사용자가 선택한 웹훅 지표 (수신 형식·신호 매핑 검증 필요)",
     "- 조건: alert() 기반 지표는 Any alert() function call · 지표별 설정 확인",
-    "- 시간봉: 4시간봉 (종목별 1개를 목표로 함 · 자동매매 단일 기준)",
+    "- 시간봉: 일봉 (1D · 종목별 1개를 목표로 함 · 정규장 데이터·봉 마감 기준)",
     "- 전달: 고정 비밀 웹훅 → 국가별 관찰·매매신호 → 주문 게이트",
     formatInstrumentGroups(items),
     TRADINGVIEW_ALERT_WATCHLIST_URL
@@ -1127,7 +1117,7 @@ function formatEarningsCalendar(items, updatedAt = new Date()) {
   const dDay = (days) => days === 0 ? "🔴 D-DAY" : days === 1 ? "🟠 D-1" : days <= 7 ? `🟡 D-${days}` : `D-${days}`;
   const clock = zonedClock(updatedAt, ALERTS_SYNC_TIMEZONE);
   return [
-    `📅 **알람 종목 어닝 캘린더 (${items.length})**`,
+    `📅 **관심종목 어닝 캘린더 (${items.length})**`,
     "",
     ...scheduled.map(({ item, schedule }) => `- ${schedule.date} · ${dDay(schedule.days)} · ${formatInstrumentLabel(item)}`),
     ...(unknown.length ? ["", "**일정 미확인**", "", ...unknown.map(({ item }) => `- ${formatInstrumentLabel(item)}`)] : []),
@@ -1208,7 +1198,9 @@ async function fetchSharedWatchlist(url = TRADINGVIEW_WATCHLIST_URL) {
     body: JSON.stringify({ symbols: { tickers: symbols, query: { types: [] } }, columns: ["name", "description", "exchange", "earnings_release_next_date", "type", "sector", "industry"] }),
     signal: AbortSignal.timeout(20_000),
   });
-  const metadata: any = metadataResponse.ok ? await metadataResponse.json() : { data: [] };
+  if (!metadataResponse.ok) throw new Error(`TradingView 종목 일정 조회 HTTP ${metadataResponse.status}`);
+  const metadata: any = await metadataResponse.json();
+  if (!Array.isArray(metadata.data) || (symbols.length && !metadata.data.length)) throw new Error("TradingView 종목 일정 응답 누락 · 기존 일정 유지");
   const names = new Map<string, string>((metadata.data || []).map((item: any) => [item.s, item.d?.[1] || item.d?.[0] || ""]));
   const earnings = new Map<string, number | null>((metadata.data || []).map((item: any) => [item.s, Number.isFinite(item.d?.[3]) ? item.d[3] : null]));
   const details = new Map<string, any>((metadata.data || []).map((item: any) => [item.s, { type: item.d?.[4], sector: item.d?.[5], industry: item.d?.[6] }]));
@@ -1262,8 +1254,36 @@ async function syncAlertRegistryMessage() {
   state.alertRegistryMessageIds = nextIds;
   state.alertRegistryUpdatedAt = new Date().toISOString();
   saveState();
-  await syncEarningsCalendarMessage(items).catch((error) => console.error("어닝 캘린더 갱신 실패:", error.message));
   return true;
+}
+
+let earningsSyncRunning = false;
+function earningsSyncDue(now, updatedAt) {
+  const clock = zonedClock(now, ALERTS_SYNC_TIMEZONE);
+  return clock.time >= ALERTS_SYNC_TIME && (!updatedAt || !Number.isFinite(Date.parse(updatedAt))
+    || zonedClock(new Date(updatedAt), ALERTS_SYNC_TIMEZONE).date !== clock.date);
+}
+
+async function checkEarningsCalendarSync(now = new Date(), force = false) {
+  const url = TRADINGVIEW_WATCHLIST_URL || TRADINGVIEW_ALERT_WATCHLIST_URL;
+  if (!url || earningsSyncRunning || (!force && !earningsSyncDue(now, state.earningsCalendarUpdatedAt))) return false;
+  earningsSyncRunning = true;
+  try {
+    const remote = await fetchSharedWatchlist(url);
+    const items = await enrichInstrumentNames(remote.symbols.map(symbol => {
+      const [exchange, ticker] = symbol.split(":");
+      return { exchange, ticker, name: state.watchlist[symbol]?.name || remote.names.get(symbol) || "",
+        nextEarningsAt: remote.earnings.get(symbol) || null };
+    }));
+    return await syncEarningsCalendarMessage(items);
+  } finally { earningsSyncRunning = false; }
+}
+
+function startEarningsCalendarScheduler() {
+  console.log(`어닝 캘린더 독립 갱신: 매일 ${ALERTS_SYNC_TIME} (${ALERTS_SYNC_TIMEZONE}) · 웹훅·주문과 무관`);
+  const check = () => void checkEarningsCalendarSync().catch(error => console.error("어닝 캘린더 갱신 실패 · 재시도 대기:", error.message));
+  check();
+  setInterval(check, 10 * 60_000);
 }
 
 async function syncEarningsCalendarMessage(items) {
@@ -1315,6 +1335,7 @@ async function refreshAlertRegistry() {
 }
 
 async function checkAlertRegistrySync(now = new Date(), force = false) {
+  if (!WEBHOOK_ENABLED) return false;
   const clock = zonedClock(now, ALERTS_SYNC_TIMEZONE);
   const firstPublish = !state.alertRegistryMessageIds.length;
   if (!force && !firstPublish && (clock.time < ALERTS_SYNC_TIME || state.alertRegistrySyncRuns[clock.date])) return false;
@@ -1328,6 +1349,7 @@ async function checkAlertRegistrySync(now = new Date(), force = false) {
 }
 
 function startAlertRegistryScheduler() {
+  if (!WEBHOOK_ENABLED) return;
   console.log(`TradingView 알람설정 갱신: 매일 ${ALERTS_SYNC_TIME} (${ALERTS_SYNC_TIMEZONE})`);
   void checkAlertRegistrySync().catch((error) => console.error("TradingView 알람설정 갱신 실패:", error.message));
   setInterval(() => {
@@ -1417,7 +1439,7 @@ async function updateWatchlist(record) {
   if (!item.koreanName && US_EXCHANGES.has(exchange) && KIWOOM_ENABLED) {
     try {
       const quote = await getOverseasKiwoomClient().getUsQuote({
-        exchange: ({ NASDAQ: "ND", ND: "ND", NYSE: "NY", NY: "NY", AMEX: "NA", NYSEARCA: "NA", ARCA: "NA", NA: "NA" })[exchange],
+        exchange: ({ NASDAQ: "ND", ND: "ND", NYSE: "NY", NY: "NY", AMEX: "NA", NYSEARCA: "NA", ARCA: "NA", NA: "NA", BATS: "NA" })[exchange],
         symbol: ticker,
       });
       if (/[가-힣]/.test(quote.name)) item.koreanName = quote.name;
@@ -1429,264 +1451,12 @@ async function updateWatchlist(record) {
   await syncWatchlistMessage();
 }
 
-async function appendDailyJournal(order) {
-  if (order.status !== "FILLED" || order.source === "TRADINGVIEW_TEST" || state.journaledOrders[order.orderNo]) return;
-  const channel = findTextChannelByName(JOURNAL_CHANNEL);
-  if (!channel) return;
-  const [instrument] = await enrichInstrumentNames([{ exchange: order.market, ticker: order.symbol, name: order.name }]);
-  await sendFormattedWebhook(channel, formatTradeJournal({ ...order, ...instrument, symbol: order.symbol }));
-  state.journaledOrders[order.orderNo] = order.updatedAt;
-  saveState();
-}
-
-async function submitAndTrackOrder(record) {
-  try {
-    if (record.payload?.paper_order_test === true) {
-      record.orderAttempt = PAPER_ORDER_TEST_ENABLED
-        ? await submitPaperTestOrder(record, {
-            enabled: true,
-            symbol: PAPER_ORDER_TEST_SYMBOL,
-            lockFile: PAPER_ORDER_TEST_LOCK_FILE,
-            client: getDomesticKiwoomClient(),
-            tracker: orderTracker,
-          })
-        : { status: "BLOCKED", reason: "PAPER_ORDER_TEST_ENABLED=false" };
-    } else {
-      const exchange = String(record.payload?.exchange || "").toUpperCase();
-      record.orderAttempt = await submitPaperOrder(record, {
-        enabled: KIWOOM_ENABLED,
-        environment: KIWOOM_ENV,
-        id: "KIWOOM",
-        domesticClient: KIWOOM_ENABLED && exchange === "KRX" ? getDomesticKiwoomClient() : null,
-        overseasClient: KIWOOM_ENABLED && exchange !== "KRX" ? getOverseasKiwoomClient() : null,
-        tracker: orderTracker,
-        partialExit1Ratio: PARTIAL_EXIT_1_RATIO,
-        partialExit2Ratio: PARTIAL_EXIT_2_RATIO,
-      });
-      if (record.orderAttempt?.status === "BLOCKED") {
-        tradingController.reconcileOrder(record, { status: "REJECTED" });
-        record.risk.openCount = tradingController.status().openCount;
-      }
-    }
-  } catch (error) {
-    if (shouldDeferUsEntry(record, error)) {
-      queueDeferredUsEntry(record);
-      record.orderAttempt = { status: "DEFERRED", reason: "미국장 종료 — 다음 정규장 재검증 대기" };
-    } else {
-      record.orderAttempt = { status: "ERROR", reason: error.message };
-    }
-    tradingController.reconcileOrder(record, { status: "REJECTED" });
-    record.risk.openCount = tradingController.status().openCount;
-  }
-  let tracking = null;
-  if (record.orderAttempt?.status === "ACCEPTED") {
-    const approvalChannel = findTextChannelByName(ORDER_APPROVAL_CHANNEL);
-    const statusMessage = approvalChannel
-      ? await sendFormattedWebhook(approvalChannel, formatOrderStatus(record.orderAttempt))
-        .catch((error) => console.error("키움 모의주문 접수 알림 실패:", error.message))
-      : null;
-    record.orderAttempt = orderTracker.record({
-      ...record.orderAttempt,
-      ...(record.orderAttempt.source === "USER_SCHEDULED_EXIT" ? { executorReportable: true } : {}),
-      ...(statusMessage?.id ? { statusMessageId: statusMessage.id } : {}),
-    });
-    tracking = record.payload?.paper_order_test === true
-      ? trackPaperTestOrder(record.orderAttempt, { client: getDomesticKiwoomClient(), tracker: orderTracker })
-      : trackPaperOrder(record.orderAttempt, {
-          domesticClient: record.orderAttempt.market === "KRX" ? getDomesticKiwoomClient() : null,
-          overseasClient: record.orderAttempt.market === "KRX" ? null : getOverseasKiwoomClient(),
-          tracker: orderTracker,
-        });
-    void tracking.then((order) => tradingController.reconcileOrder(record, order))
-      .catch((error) => console.error("키움 모의주문 체결조회 실패:", error.message));
-  }
-  return record.orderAttempt;
-}
-
-function deferredUsEntryKey(payload) {
-  return `${String(payload?.exchange || "").toUpperCase()}:${String(payload?.ticker || "").toUpperCase()}`;
-}
-
-function queueDeferredUsEntry(record) {
-  const key = deferredUsEntryKey(record.payload);
-  const previous = state.deferredUsEntries[key];
-  const queuedRecord = JSON.parse(JSON.stringify(record));
-  delete queuedRecord.orderAttempt;
-  state.deferredUsEntries[key] = {
-    queuedAt: previous?.queuedAt || new Date().toISOString(),
-    lastAttemptMarketDate: previous?.lastAttemptMarketDate || "",
-    record: queuedRecord,
-  };
-  saveState();
-}
-
-function supersedeDeferredUsEntry(record) {
-  const exchange = String(record.payload?.exchange || "").toUpperCase();
-  if (!US_EXCHANGES.has(exchange) || !["BUY", "SELL"].includes(record.payload?.action)) return;
-  const key = deferredUsEntryKey(record.payload);
-  if (!state.deferredUsEntries[key]) return;
-  delete state.deferredUsEntries[key];
-  saveState();
-}
-
-async function notifyDeferredUsEntry(message) {
-  const channel = findTextChannelByName(ORDER_APPROVAL_CHANNEL);
-  if (channel) await channel.send({ content: message, allowedMentions: { parse: [] } });
-}
-
-async function checkDeferredUsEntries(now = new Date()) {
-  if (!isUsRegularSession(now)) return;
-  const marketDate = usSessionClock(now).date;
-  for (const [key, entry] of Object.entries(state.deferredUsEntries) as [string, any][]) {
-    if (entry.lastAttemptMarketDate === marketDate) continue;
-    if (now.getTime() - new Date(entry.queuedAt).getTime() > DEFERRED_US_ENTRY_MAX_AGE_MS) {
-      delete state.deferredUsEntries[key];
-      saveState();
-      await notifyDeferredUsEntry(`⌛ 미국 모의 진입 만료 — ${entry.record.payload.name || entry.record.payload.ticker} (${entry.record.payload.ticker})`);
-      continue;
-    }
-
-    entry.lastAttemptMarketDate = marketDate;
-    saveState();
-    const record = entry.record;
-    try {
-      const exchange = { NASDAQ: "ND", ND: "ND", NYSE: "NY", NY: "NY", AMEX: "NA", NYSEARCA: "NA", ARCA: "NA", NA: "NA" }[
-        String(record.payload.exchange || "").toUpperCase()
-      ];
-      const quote = await getOverseasKiwoomClient().getUsQuote({ exchange, symbol: record.payload.ticker });
-      record.payload.price = quote.currentPrice;
-      if (quote.name) record.payload.name = quote.name;
-      usAccountCache = null;
-      record.positionPreview = await buildPositionPreview(record);
-      record.risk = tradingController.evaluate(record);
-      if (!["PAPER_ENTRY", "PAPER_ADD"].includes(record.risk.verdict)) {
-        delete state.deferredUsEntries[key];
-        saveState();
-        await notifyDeferredUsEntry(`🛑 미국 모의 진입 재검증 차단 — ${record.payload.name || record.payload.ticker} (${record.payload.ticker}) · ${record.risk.reason}`);
-        continue;
-      }
-
-      const order = await submitAndTrackOrder(record);
-      if (order?.status === "DEFERRED") continue;
-      delete state.deferredUsEntries[key];
-      saveState();
-      if (order?.status !== "ACCEPTED") {
-        await notifyDeferredUsEntry(`🛑 미국 모의 진입 재주문 실패 — ${record.payload.name || record.payload.ticker} (${record.payload.ticker}) · ${order?.reason || "주문 미생성"}`);
-      }
-    } catch (error) {
-      await notifyDeferredUsEntry(`⚠️ 미국 모의 진입 재검증 실패 — ${record.payload.name || record.payload.ticker} (${record.payload.ticker}) · 다음 정규장에 다시 확인 · ${error.message}`);
-    }
-  }
-}
-
-function updateScheduledPaperExitFromOrder(order) {
-  const entry = (Object.values(state.scheduledPaperExits) as any[]).find((item) => item.orderNo === order.orderNo);
-  if (!entry || entry.status === order.status) return;
-  entry.status = order.status;
-  entry.updatedAt = order.updatedAt || new Date().toISOString();
-  saveState();
-}
-
-async function checkScheduledPaperExits(now = new Date()) {
-  for (const entry of Object.values(state.scheduledPaperExits) as any[]) {
-    const phase = scheduledPaperExitPhase(entry, now);
-    if (phase === "WAITING" || !["DUE", "EXPIRED", "INVALID"].includes(phase)) continue;
-    if (phase !== "DUE") {
-      entry.status = phase;
-      entry.updatedAt = now.toISOString();
-      saveState();
-      const channel = findTextChannelByName(WEBHOOK_SYSTEM_CHANNEL);
-      if (channel) await channel.send(`🛑 예약 매도 ${phase} — ${entry.name} (${entry.ticker})`);
-      continue;
-    }
-
-    const status = tradingController.status();
-    if (!KIWOOM_ENABLED || KIWOOM_ENV !== "mock" || status.mode !== "PAPER_AUTO") {
-      entry.status = "BLOCKED";
-      entry.reason = "키움 국내 모의 자동주문 모드가 아님";
-      entry.updatedAt = now.toISOString();
-      saveState();
-      const channel = findTextChannelByName(WEBHOOK_SYSTEM_CHANNEL);
-      if (channel) await channel.send(`🛑 예약 매도 차단 — ${entry.name} (${entry.ticker}) · ${entry.reason}`);
-      continue;
-    }
-
-    entry.status = "SUBMITTING";
-    entry.updatedAt = now.toISOString();
-    saveState();
-    const record = {
-      requestId: `scheduled-exit-${entry.id}`,
-      receivedAt: now.toISOString(),
-      source: "USER_SCHEDULED_EXIT",
-      validation: { ok: true },
-      payload: {
-        ticker: entry.ticker, name: entry.name, exchange: entry.exchange,
-        action: "SELL", type: "사용자 예약 전량청산",
-      },
-      outcome: { decision: "EXIT_CANDIDATE", signal: { signalCode: "USER_SCHEDULED_EXIT" } },
-      risk: { verdict: "PAPER_EXIT", reason: "사용자 예약 모의 전량청산" },
-    };
-    const order = await submitAndTrackOrder(record);
-    entry.status = order?.status === "ACCEPTED" ? "ACCEPTED" : "FAILED";
-    entry.orderNo = order?.orderNo || "";
-    entry.reason = order?.reason || "";
-    entry.updatedAt = new Date().toISOString();
-    saveState();
-    const channel = findTextChannelByName(WEBHOOK_SYSTEM_CHANNEL);
-    if (channel) await channel.send(order?.status === "ACCEPTED"
-      ? `📤 예약 매도 전송 — ${entry.name} (${entry.ticker}) 보유 가능 수량 전량`
-      : `🛑 예약 매도 실패 — ${entry.name} (${entry.ticker}) · ${entry.reason || "주문 미생성"}`);
-  }
-}
-
-function startScheduledPaperExitScheduler() {
-  const pending = (Object.values(state.scheduledPaperExits) as any[]).filter((entry) => entry.status === "SCHEDULED");
-  if (pending.length) console.log(`키움 모의 예약 전량매도: ${pending.length}건`);
-  void checkScheduledPaperExits().catch((error) => console.error("키움 모의 예약 매도 실패:", error.message));
-  void checkDeferredUsEntries().catch((error) => console.error("키움 미국 모의 진입 재검증 실패:", error.message));
-  setInterval(() => {
-    void checkScheduledPaperExits().catch((error) => console.error("키움 모의 예약 매도 실패:", error.message));
-    void checkDeferredUsEntries().catch((error) => console.error("키움 미국 모의 진입 재검증 실패:", error.message));
-  }, 15_000);
-}
-
-async function queueBuyApproval(record) {
-  const now = Date.now();
-  for (const [key, item] of Object.entries(state.buyApprovals) as [string, any][]) {
-    if (item.expiresAt <= now) delete state.buyApprovals[key];
-  }
-  const approval = createBuyApproval(record, BUY_APPROVAL_TTL_MINUTES * 60_000, now);
-  state.buyApprovals[approval.key] = approval;
-  saveState();
-  const channel = findTextChannelByName(ORDER_APPROVAL_CHANNEL);
-  if (channel) {
-    await sendFormattedWebhook(channel, formatBuyApproval(record, approval, BUY_APPROVAL_TTL_MINUTES));
-  }
-}
-
 async function publishWebhookRecord(record, options: any = {}) {
   if (recordAlertReceipt(state.alertEvidence, record)) saveState();
   await updateWatchlist(record);
-  if (options.replayOnly && !ACCOUNT_NEUTRAL_SIGNAL_SERVER) {
-    const formatted = formatWebhookRecord(record);
-    const channelNames = formatted.targetChannels || [formatted.targetChannel
-      || (formatted.channel === "signal" ? WEBHOOK_SIGNAL_CHANNEL : WEBHOOK_SYSTEM_CHANNEL)];
-    for (const channelName of channelNames) {
-      const channel = findTextChannelByName(channelName, SIGNAL_MARKETS.some(m => m.transport === channelName) ? undefined : formatted.targetCategory);
-      if (!channel) throw new Error(`Discord 채널을 찾지 못했습니다: #${channelName}`);
-      await sendFormattedWebhook(channel, formatted, "♻️ **수신 중단 중 발생한 신호 복구**");
-    }
-    return;
-  }
-  supersedeDeferredUsEntry(record);
-  if (!ACCOUNT_NEUTRAL_SIGNAL_SERVER) record.positionPreview = await buildPositionPreview(record);
   record.risk = tradingController.evaluate(record);
   try { recordForwardStudy(path.join(ROOT, "forward-policy-study.json"), record, { recovered: Boolean(options.replayOnly), policyHash: SIGNAL_POLICY_HASH }); }
   catch (error) { console.error("주문 없는 정책 비교 기록 실패:", error.message); }
-  if (!ACCOUNT_NEUTRAL_SIGNAL_SERVER) {
-    if (record.risk.verdict === "BUY_PENDING_APPROVAL") await queueBuyApproval(record);
-    else await submitAndTrackOrder(record);
-  }
   const formatted = formatWebhookRecord(record);
   const channelNames = formatted.targetChannels || [formatted.targetChannel
     || (formatted.channel === "signal" ? WEBHOOK_SIGNAL_CHANNEL : WEBHOOK_SYSTEM_CHANNEL)];
@@ -1695,7 +1465,6 @@ async function publishWebhookRecord(record, options: any = {}) {
     if (!channel) throw new Error(`Discord 채널을 찾지 못했습니다: #${channelName}`);
     await sendFormattedWebhook(channel, formatted);
   }
-  signalReviewBatcher?.add(record);
 }
 
 function getDomesticKiwoomClient() {
@@ -1722,238 +1491,40 @@ function getOverseasKiwoomClient() {
   return overseasKiwoomClient;
 }
 
-async function getUsAccountSnapshot() {
-  if (usAccountCache && Date.now() - usAccountCache.cachedAt < 5_000) return usAccountCache;
-  const client = getOverseasKiwoomClient();
-  await client.getAccessToken();
-  const [cash, balance] = await Promise.all([client.getUsCash(), client.getUsBalance()]);
-  usAccountCache = {
-    cachedAt: Date.now(),
-    equity: cash.usd + balance.totalEvaluation,
-    availableCash: cash.usd,
-    holdings: balance.holdings.length,
-    holdingSymbols: balance.holdings.map((item) => item.code),
-    holdingPositions: balance.holdings,
-  };
-  return usAccountCache;
-}
-
-async function getDomesticAccountSnapshot() {
-  if (domesticAccountCache && Date.now() - domesticAccountCache.cachedAt < 5_000) return domesticAccountCache;
-  const client = getDomesticKiwoomClient();
-  await client.getAccessToken();
-  const [balance, cash] = await Promise.all([client.getDomesticBalance(), client.getDomesticCash()]);
-  domesticAccountCache = {
-    cachedAt: Date.now(),
-    equity: balance.estimatedAssets,
-    availableCash: cash.orderableAmount,
-    holdings: balance.holdings.length,
-    holdingSymbols: balance.holdings.map((item) => item.code.replace(/^A/, "")),
-    holdingPositions: balance.holdings,
-  };
-  return domesticAccountCache;
-}
-
-async function syncMyPortfolioMessage() {
-  if (!KIWOOM_ENABLED) return false;
-  const channel = findTextChannelByName(MY_PORTFOLIO_CHANNEL);
-  if (!channel) return false;
-  const [domestic, overseas] = await Promise.all([
-    getDomesticAccountSnapshot(),
-    getUsAccountSnapshot(),
-  ]);
-  const [domesticHoldings, overseasHoldings] = await Promise.all([
-    enrichInstrumentNames(domestic.holdingPositions.map((item) => ({ ...item, exchange: "KRX", ticker: item.code }))),
-    enrichInstrumentNames(overseas.holdingPositions.map((item) => ({ ...item, exchange: item.exchange || item.market || "NASDAQ", ticker: item.code }))),
-  ]);
-  const updatedAt = new Date().toISOString();
-  const message = await editOrSend(channel, state.myPortfolioMessageId, formatMyPortfolioMessage({
-    domestic: { ...domestic, holdingPositions: domesticHoldings },
-    overseas: { ...overseas, holdingPositions: overseasHoldings },
-    environment: KIWOOM_ENV,
-    updatedAt,
-  }));
-  state.myPortfolioMessageId = message.id;
-  state.myPortfolioUpdatedAt = updatedAt;
-  saveState();
-  return true;
-}
-
-function startMyPortfolioScheduler() {
-  if (ACCOUNT_NEUTRAL_SIGNAL_SERVER || !KIWOOM_ENABLED) return;
-  console.log(`나의 포트폴리오 갱신: ${MY_PORTFOLIO_SYNC_MINUTES}분마다 #${MY_PORTFOLIO_CHANNEL}`);
-  void syncMyPortfolioMessage().catch((error) => console.error("나의 포트폴리오 갱신 실패:", error.message));
-  setInterval(() => {
-    usAccountCache = null;
-    domesticAccountCache = null;
-    void syncMyPortfolioMessage().catch((error) => console.error("나의 포트폴리오 갱신 실패:", error.message));
-  }, MY_PORTFOLIO_SYNC_MINUTES * 60_000);
-}
-
-async function buildPositionPreview(record) {
-  if (!["ENTRY_CANDIDATE", "ADD_CANDIDATE"].includes(record?.outcome?.decision)) return null;
-  if (PAPER_ORDER_TEST_ENABLED && record.payload.paper_order_test === true
-      && record.payload.exchange === "KRX" && record.payload.ticker === PAPER_ORDER_TEST_SYMBOL) return null;
-  if (!KIWOOM_ENABLED) return { available: false, blocked: false, reason: "KIWOOM_ENABLED=false" };
-  try {
-    const exchange = String(record.payload.exchange || "").toUpperCase();
-    const account = exchange === "KRX"
-      ? { ...(await getDomesticAccountSnapshot()), currency: "KRW" }
-      : US_EXCHANGES.has(exchange)
-        ? { ...(await getUsAccountSnapshot()), currency: "USD" }
-        : null;
-    if (!account) return { available: true, blocked: true, reason: `지원하지 않는 거래소: ${exchange || "없음"}` };
-    const trackedPositions = tradingController.status().positions;
-    const trackedSymbols = trackedPositions.map((position) => position.ticker);
-    const ticker = String(record.payload.ticker || "").toUpperCase();
-    const matchingHoldings = account.holdingPositions.filter((holding) => String(holding.code).replace(/^A(?=\d{6}$)/, "").toUpperCase() === ticker);
-    const brokerPositionValue = matchingHoldings.reduce(
-      (sum, holding) => sum + (holding.evaluationAmount || holding.quantity * record.payload.price), 0,
-    );
-    const brokerPositionQuantity = matchingHoldings.reduce((sum, holding) => sum + holding.quantity, 0);
-    const trackedPosition = trackedPositions.find((position) => String(position.ticker).toUpperCase() === ticker);
-    const trackedPositionQuantity = trackedPosition?.quantity || 0;
-    const currentPositionValue = Math.max(brokerPositionValue, trackedPositionQuantity * record.payload.price);
-    const positionProfitable = inferPositionProfitable(matchingHoldings, trackedPosition, record.payload.price);
-    return calculateWebhookPositionPreview(record, {
-      ...account,
-      currentPositionValue,
-      currentPositionQuantity: Math.max(brokerPositionQuantity, trackedPositionQuantity),
-      hasExistingPosition: matchingHoldings.length > 0 || Boolean(trackedPosition),
-      positionProfitable,
-      openPositions: new Set([...account.holdingSymbols, ...trackedSymbols]).size,
-      maxOpenPositions: MAX_OPEN_POSITIONS,
-    });
-  } catch (error) {
-    return { available: true, blocked: true, reason: `키움 모의계좌 조회 실패: ${error.message}` };
-  }
-}
-
 function startTradingController() {
   tradingController = new TradeController({
-    maxOpenPositions: MAX_OPEN_POSITIONS,
-    accountNeutral: ACCOUNT_NEUTRAL_SIGNAL_SERVER,
-    buyApprovalRequired: BUY_APPROVAL_REQUIRED,
-    earlyEntryApprovalEnabled: EARLY_ENTRY_APPROVAL_ENABLED,
+    accountNeutral: true,
     initialMode: TRADING_MODE,
     stateFile: path.resolve(ROOT, TRADING_STATE_FILE),
     decisionLogFile: path.resolve(ROOT, TRADING_DECISION_LOG_FILE),
   });
-  const status = tradingController.status();
-  console.log(`자동매매 게이트: ${status.mode}, 모의 종목 수 제한 없음, 실계좌 주문 차단`);
-  console.log(`공통 신호 서버: ${ACCOUNT_NEUTRAL_SIGNAL_SERVER ? "계좌 중립 · 주문 실행기 분리" : "키움 계좌 결합"}`);
-  if (!ACCOUNT_NEUTRAL_SIGNAL_SERVER) {
-    console.log(`키움 국내·미국 모의 자동주문: ${KIWOOM_ENABLED && KIWOOM_ENV === "mock" && status.mode === "PAPER_AUTO" ? "활성" : "비활성"}`);
-  }
-  console.log(`BUY 사용자 승인 시험: ${BUY_APPROVAL_REQUIRED ? `${BUY_APPROVAL_TTL_MINUTES}분 / #${ORDER_APPROVAL_CHANNEL}` : "비활성"}`);
-  console.log(`일봉 초기 신호 소액 승인: ${EARLY_ENTRY_APPROVAL_ENABLED ? `${BUY_APPROVAL_TTL_MINUTES}분 / #${ORDER_APPROVAL_CHANNEL}` : "비활성"}`);
-  console.log(`TradingView→키움 국내 모의주문 1회 테스트: ${PAPER_ORDER_TEST_ENABLED ? `${PAPER_ORDER_TEST_SYMBOL} 1주` : "비활성"}`);
+  console.log("공통 신호 서버: 계좌 중립 · 주문 실행기 분리 · " + tradingController.status().mode);
 }
 
 function tradingStatusText() {
   const status = tradingController.status();
-  if (ACCOUNT_NEUTRAL_SIGNAL_SERVER) {
-    return [
-      "🧭 **공통 신호 게이트 상태**",
-      `모드: \`${status.mode}\``,
-      `신규 진입 신호: ${status.halted ? "중지" : "허용"}`,
-      "계좌 판단: 각 사용자의 계좌 주문 실행기에서 현금·보유량·수량 재계산",
-      "BUY: 사용자 승인 후 계좌별 모의주문",
-      "SELL: 계좌 주문 실행기가 자동 처리",
-      `실제 주문: ${status.liveOrdersEnabled ? "활성" : "🔒 차단"}`,
-    ].join("\n");
-  }
-  const positions = status.positions.length
-    ? status.positions.map((position) => `${position.ticker} ${position.name || ""} @ ${position.entrySignalPrice}`).join("\n")
-    : "없음";
   return [
-    "🛡️ **자동매매 상태**",
-    `모드: \`${status.mode}\``,
-    `신규 진입: ${status.halted ? "중지" : "허용"}`,
-    `모의 보유: ${status.openCount}종목 · 종목 수 제한 없음`,
-    `미완료 주문: ${orderTracker.pending().length}건`,
-    `미국장 종료 재검증 대기: ${Object.keys(state.deferredUsEntries).length}건`,
-    `키움 모의 자동주문: ${KIWOOM_ENABLED && KIWOOM_ENV === "mock" && status.mode === "PAPER_AUTO" ? "활성" : "비활성"}`,
-    `BUY 승인 시험: ${BUY_APPROVAL_REQUIRED ? `활성 (${BUY_APPROVAL_TTL_MINUTES}분)` : "비활성"}`,
-    `일봉 초기 신호 소액 승인: ${EARLY_ENTRY_APPROVAL_ENABLED ? `활성 (${BUY_APPROVAL_TTL_MINUTES}분)` : "비활성"}`,
-    `TradingView 모의주문 1회 테스트: ${PAPER_ORDER_TEST_ENABLED ? `${PAPER_ORDER_TEST_SYMBOL} 1주 활성` : "비활성"}`,
-    `실제 주문: ${status.liveOrdersEnabled ? "활성" : "🔒 차단"}`,
-    `포지션:\n${positions}`,
+    "🧭 **공통 신호 게이트 상태**",
+    "모드: " + status.mode,
+    "신규 진입 신호: " + (status.halted ? "중지" : "허용"),
+    "계좌 판단: 각 사용자의 계좌 주문 실행기에서 현금·보유량·수량 재계산",
+    "BUY/SELL: 각 계좌 실행기의 전략·승인·실계좌 설정에 따라 처리",
+    "주문·자동매매 상태는 해당 계좌 채널에서 확인",
+    "이 공통 신호 서버는 직접 주문하지 않습니다.",
   ].join("\n");
 }
 
 function tradingHelpText() {
-  if (ACCOUNT_NEUTRAL_SIGNAL_SERVER) {
-    return [
-      "🧾 **공통 신호 서버 명령어**",
-      "`!trade status` 공통 신호 게이트 상태",
-      "`!trade shadow` 판단·기록만",
-      "`!trade paper` 계좌 실행기로 모의 매매의도 전달",
-      "`!trade halt` 신규 진입 신호 중지",
-      "`!trade resume` 신규 진입 신호 재개",
-      "`!trade off` 매매 판단 중지",
-      "계좌별 상태·최근 주문은 각 사용자 시스템 채널에서 `계좌 상태 보여줘`, `계좌 최근 주문 보여줘`",
-      "실계좌 주문 기능은 사용자별 계좌 실행기에 있으며, 별도 잠금을 해제하기 전에는 실행되지 않습니다.",
-    ].join("\n");
-  }
   return [
-    "🧾 **자동매매 명령어**",
-    "`!trade status` 현재 상태",
-    "`!trade orders` 최근 키움 모의주문",
-    "`!trade size 진입가 손절가 등급` 모의 주문수량 계산",
+    "🧾 **공통 신호 서버 명령어**",
+    "`!trade status` 공통 신호 게이트 상태",
     "`!trade shadow` 판단·기록만",
-    "`!trade paper` 키움 모의투자 준비 모드",
-    "`!trade halt` 신규 진입 중지",
-    "`!trade resume` 신규 진입 재개",
+    "`!trade paper` 계좌 실행기로 매매의도 전달",
+    "`!trade halt` 신규 진입 신호 중지",
+    "`!trade resume` 신규 진입 신호 재개",
     "`!trade off` 매매 판단 중지",
-    `BUY 승인 대기 신호는 #${ORDER_APPROVAL_CHANNEL}에서 \`사줘 티커\``,
+    "계좌별 상태·최근 주문은 각 사용자 시스템 채널에서 `계좌 상태 보여줘`, `계좌 최근 주문 보여줘`",
     "실계좌 주문 기능은 사용자별 계좌 실행기에 있으며, 별도 잠금을 해제하기 전에는 실행되지 않습니다.",
-  ].join("\n");
-}
-
-async function tradingSizeText(command) {
-  const [, entryText, stopText, grade = "B"] = command.split(/\s+/);
-  const entryPrice = Number(entryText);
-  const stopPrice = Number(stopText);
-  if (!Number.isFinite(entryPrice) || !Number.isFinite(stopPrice)) {
-    return "사용법: `!trade size 250 240 A`";
-  }
-  const client = new KiwoomClient({
-    appKey: process.env.KIWOOM_OVERSEAS_APP_KEY,
-    secretKey: process.env.KIWOOM_OVERSEAS_SECRET_KEY,
-    environment: KIWOOM_ENV,
-    timeoutMs: KIWOOM_TIMEOUT_MS,
-  });
-  const cash = await client.getUsCash();
-  const balance = await client.getUsBalance();
-  const equity = cash.usd + balance.totalEvaluation;
-  const result = calculatePositionSize({
-    equity,
-    availableCash: cash.usd,
-    entryPrice,
-    stopPrice,
-    conviction: grade,
-    openPositions: balance.holdings.length,
-    maxOpenPositions: MAX_OPEN_POSITIONS,
-  });
-  if (result.blocked) return `🛑 **모의 수량 계산 차단** — ${result.reason}`;
-  const usd = (value) => `$${value.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
-  return [
-    "📐 **키움 해외 모의주문 수량**",
-    `계좌 평가액: ${usd(equity)} / 사용 가능 현금: ${usd(cash.usd)}`,
-    `진입가: ${usd(entryPrice)} / 손절가: ${usd(stopPrice)} / 등급: ${grade.toUpperCase()}`,
-    `주문수량: **${result.quantity}주** / 예상 투자금: ${usd(result.positionValue)}`,
-    `손절 시 예상손실: ${usd(result.stopLossAmount)} / 적용 위험한도: ${usd(result.riskBudget)}`,
-    "주문은 생성하지 않았습니다.",
-  ].join("\n");
-}
-
-function tradingOrdersText() {
-  const orders = orderTracker.list().slice(0, 10);
-  if (!orders.length) return "📭 저장된 키움 모의주문이 없습니다.";
-  return [
-    "📋 **최근 키움 모의주문**",
-    ...orders.map((order) => `${order.symbol || "-"} ${order.side || "-"} · \`${order.status}\` · 주문번호 …${order.orderNo.slice(-4)}`),
   ].join("\n");
 }
 
@@ -1968,23 +1539,11 @@ async function handleTradingCommand(message, content) {
     return;
   }
   if (command === "orders" || command === "주문") {
-    if (ACCOUNT_NEUTRAL_SIGNAL_SERVER) {
-      await message.reply("최근 주문은 각 사용자의 #시스템상태 채널에서 `계좌 최근 주문 보여줘`라고 요청해 주세요.");
-      return;
-    }
-    await message.reply(tradingOrdersText());
+    await message.reply("최근 주문은 각 사용자의 #시스템상태 채널에서 `계좌 최근 주문 보여줘`라고 요청해 주세요.");
     return;
   }
   if (command.startsWith("size ") || command.startsWith("수량 ")) {
-    if (ACCOUNT_NEUTRAL_SIGNAL_SERVER) {
-      await message.reply("주문수량은 각 계좌 주문 실행기가 자신의 현금·보유량·종목 비중으로 계산합니다.");
-      return;
-    }
-    try {
-      await message.reply(await tradingSizeText(command));
-    } catch (error) {
-      await message.reply(`🛑 수량 계산 실패: ${error.message}`);
-    }
+    await message.reply("주문수량은 각 계좌 주문 실행기가 자신의 현금·보유량·종목 비중으로 계산합니다.");
     return;
   }
   if (command === "halt" || command === "중지") tradingController.setHalted(true);
@@ -1993,7 +1552,7 @@ async function handleTradingCommand(message, content) {
   else if (command === "shadow") tradingController.setMode("SHADOW");
   else if (command === "paper") tradingController.setMode("PAPER_AUTO");
   else if (command === "live") {
-    await message.reply("실전 주문은 아직 연결되지 않았으며 활성화할 수 없습니다.");
+    await message.reply("실계좌 주문은 해당 계좌 실행기에서 운영합니다. 공통 신호 서버에서는 활성화하지 않습니다.");
     return;
   } else {
     await message.reply(tradingHelpText());
@@ -2002,118 +1561,14 @@ async function handleTradingCommand(message, content) {
   await message.reply(tradingStatusText());
 }
 
-async function handleBuyApprovalCommand(message, content) {
-  if (message.channel.name !== ORDER_APPROVAL_CHANNEL) {
-    await message.reply(`\`사줘\` 명령은 #${ORDER_APPROVAL_CHANNEL}에서 사용해 주세요.`);
-    return;
-  }
-  if (!BUY_APPROVAL_REQUIRED && !EARLY_ENTRY_APPROVAL_ENABLED) {
-    await message.reply("현재 BUY 승인 기능이 비활성 상태입니다.");
-    return;
-  }
-  const command = parseBuyApprovalCommand(content);
-  if (command.ambiguous) {
-    await message.reply("주문 뜻이 애매합니다. `사줘`, `키움만`, `한투만`, `안 사` 중 하나로 다시 말해 주세요.");
-    return;
-  }
-  if (command.action === "CANCEL") {
-    await message.reply("이전 키움 단독 승인기는 취소 문장을 주문으로 처리하지 않습니다.");
-    return;
-  }
-  if (!command.brokers.includes("KIWOOM")) {
-    await message.reply("이전 키움 단독 승인기에서는 `키움만`만 처리할 수 있습니다.");
-    return;
-  }
-  let { ticker } = command;
-  if (!ticker && message.reference?.messageId) {
-    try {
-      const referenced = await message.channel.messages.fetch(message.reference.messageId);
-      ticker = (referenced.content.match(/사줘\s+([A-Z0-9._:-]+)/i)?.[1] || "").split(":").pop().toUpperCase();
-    } catch { /* 답장 대상이 없으면 아래 사용법을 안내한다. */ }
-  }
-  if (!ticker) {
-    await message.reply("사용법: `사줘 009830` 또는 승인 대기 메시지에 답장으로 `사줘`");
-    return;
-  }
-  const found = findBuyApproval(state.buyApprovals, ticker);
-  if (found.status === "NOT_FOUND") {
-    await message.reply(`승인 대기 중인 ${ticker} BUY 신호가 없습니다.`);
-    return;
-  }
-  if (found.status === "EXPIRED") {
-    delete state.buyApprovals[found.approval.key];
-    saveState();
-    await message.reply(`${ticker} BUY 신호의 승인 시간이 만료되었습니다. 새 신호를 기다려 주세요.`);
-    return;
-  }
-
-  const record = structuredClone(found.approval.record);
-  try {
-    record.positionPreview = await buildPositionPreview(record);
-    record.buyApproved = true;
-    delete state.buyApprovals[found.approval.key];
-    saveState();
-    record.risk = tradingController.evaluate(record);
-    if (!["PAPER_ENTRY", "PAPER_ADD"].includes(record.risk.verdict)) {
-      await message.reply(`🛑 ${ticker} BUY 승인 차단 — ${record.risk.reason}`);
-      return;
-    }
-    const order = await submitAndTrackOrder(record);
-    await message.reply(order?.status === "ACCEPTED"
-      ? `✅ ${ticker} BUY 승인 완료 — 키움 모의주문을 전송했습니다.`
-      : `🛑 ${ticker} BUY 주문 차단 — ${order?.reason || "주문을 생성하지 못했습니다."}`);
-  } catch (error) {
-    await message.reply(`🛑 ${ticker} BUY 승인 처리 실패 — ${error.message}`);
-  }
-}
-
-async function startOrderStatusWatcher() {
-  if (ACCOUNT_NEUTRAL_SIGNAL_SERVER) return;
-  const unresolved = orderTracker.markPreviousDayOrdersForReconciliation();
-  if (unresolved.length) console.log(`과거 미완료 주문 ${unresolved.length}건은 증권사 종료 증빙 확인이 필요합니다. 기록을 유지합니다.`);
-  let revision = orderTracker.snapshot().revision;
-  const pending = orderTracker.unnotifiedPending();
-  if (pending.length) {
-    const channel = findTextChannelByName(WEBHOOK_SYSTEM_CHANNEL);
-    if (channel) {
-      await sendChunks(channel, `♻️ **재시작 복구** — 미완료 키움 모의주문 ${pending.length}건을 불러왔습니다.`);
-      orderTracker.markRecoveryNotified(pending);
-    }
-  }
-  fs.watchFile(KIWOOM_ORDER_STATE_FILE, { interval: 1000 }, async () => {
-    try {
-      const snapshot = orderTracker.snapshot();
-      const changed = (Object.values(snapshot.orders) as any[])
-        .filter((order) => order.revision > revision)
-        .sort((a, b) => a.revision - b.revision);
-      revision = snapshot.revision;
-      const channel = findTextChannelByName(ORDER_EXECUTION_CHANNEL);
-      for (const order of changed.filter((item) => item.status !== "ACCEPTED")) {
-        updateScheduledPaperExitFromOrder(order);
-        if (channel) await sendFormattedWebhook(channel, formatOrderStatus(order));
-        await appendDailyJournal(order);
-        if (order.status === "FILLED") {
-          usAccountCache = null;
-          domesticAccountCache = null;
-          await syncMyPortfolioMessage().catch((error) => {
-            console.error("나의 포트폴리오 체결 후 갱신 실패:", error.message);
-          });
-        }
-      }
-    } catch (error) {
-      console.error("키움 주문상태 알림 실패:", error.message);
-    }
-  });
-}
-
 async function notifySignalServerStartup() {
   const channel = findTextChannelByName(WEBHOOK_SYSTEM_CHANNEL);
   const botTag = clients.get("druckenmiller")?.user?.tag;
   if (!channel || !botTag) return;
   await sendChunks(channel, formatBrokerStartup(
-    "공통 신호 서버",
+    WEBHOOK_ENABLED ? "공통 신호 서버" : "공통 리서치 서버",
     botTag,
-    `TradingView 웹훅 ${WEBHOOK_ENABLED ? "수신" : "비활성"} · 계좌 중립 신호 전달`,
+    WEBHOOK_ENABLED ? "TradingView 웹훅 수신 · 계좌 중립 신호 전달" : "웹훅·알람설정·신호 리포트 비활성 · 브리핑·관심종목·토론 유지",
   ));
 }
 
@@ -2160,63 +1615,6 @@ async function startTunnelStartupNotifier(
   schedule(() => startTunnelStartupNotifier(attempt + 1, notify, schedule, log), attempt < 14 ? 2_000 : 30_000);
 }
 
-const getSepaAnalysis = createSepaService({
-  analyze:(prompt,record,context)=>{
-    const channel=context.channelId || "sepa-public";
-    const version=conversationVersion(channel);
-    return enqueueAi(()=>{
-      if(context.signal?.aborted) throw context.signal.reason;
-      if(Date.now()>=context.deadline) throw Object.assign(Error("SEPA 대기 시간이 초과됐습니다."),{code:"AI_TIMEOUT"});
-      return invokeAgyModel(PERSONAS.find(p=>p.id==="minervini"),prompt,[],channel,version,modelChain(),0,Math.min(AI_TIMEOUT_MS,90000),context.signal,Math.min(AI_TIMEOUT_MS,context.deadline-Date.now()));
-    }, "background");
-  },
-  readCache:key=>state.sepaAnalyses[key],
-  writeCache:(key,value)=>{
-    state.sepaAnalyses[key]=value;
-    for(const old of Object.keys(state.sepaAnalyses).slice(0,-200)) delete state.sepaAnalyses[old];
-    saveState();
-  },
-});
-
-async function runSignalReviewBatch(records) {
-  for (const record of records.filter(r => signalMarket(r) && isSepaEligibleSignal(r))) {
-    const market = signalMarket(record);
-    const channel = findTextChannelByName(marketChannelName(market, "sepa분석"), market.category);
-    if (!channel) throw new Error("Discord 채널을 찾지 못했습니다: #sepa분석");
-    const key = "v3:" + signalAnalysisKey(record);
-    const previous = state.sepaResearch[key] || {};
-    if (previous.complete || previous.nextAttemptAt > Date.now()) continue;
-    try {
-      const parsed = await getSepaAnalysis(record,channel.id);
-      const cards = formatSepaCards(parsed, record);
-      const ids = [...(previous.ids || [])];
-      for (let index=0; index<cards.length; index++) {
-        const sent = await editOrSend(channel,ids[index],{embeds:[cards[index]],allowedMentions:{parse:[]}});
-        ids[index]=sent.id;
-        state.sepaResearch[key]={...previous,ids}; saveState();
-      }
-      state.sepaResearch[key] = {ids,completedAt:new Date().toISOString(),complete:parsed.complete,nextAttemptAt:parsed.complete?0:Date.now()+900000};
-    } catch(error) {
-      state.sepaResearch[key] = {...state.sepaResearch[key],complete:false,nextAttemptAt:Date.now()+900000};
-      saveState();
-      throw error;
-    }
-    for (const [old,job] of Object.entries(state.sepaResearch) as [string,any][]) {
-      if(job.complete && Date.now()-Date.parse(job.completedAt)>7*86400000) delete state.sepaResearch[old];
-    }
-    saveState();
-  }
-  records = records.filter(record => !signalMarket(record));
-  if (!records.length) return;
-  const channel = findTextChannelByName(AI_SIGNAL_REVIEW_CHANNEL);
-  if (!channel) throw new Error(`Discord 채널을 찾지 못했습니다: #${AI_SIGNAL_REVIEW_CHANNEL}`);
-  const symbols = records.map((record) => `${record.payload.ticker} ${record.payload.action}`).join(", ");
-  await channel.send(`🔭 **워치리스트 사전 검토 시작** — ${symbols}\n관찰 신호이며 주문 판단과는 분리됩니다.`);
-  console.log(`AI 신호 검토 시작: ${symbols}`);
-  await runGroupDiscussion({ channel }, buildSignalReviewTopic(records));
-  console.log(`AI 신호 검토 완료: ${symbols}`);
-}
-
 async function refreshSignalReports() {
   const file = path.resolve(ROOT, WEBHOOK_LOG_FILE);
   // ponytail: reuse the small local signal log; add an incremental index if reading it becomes costly.
@@ -2226,27 +1624,11 @@ async function refreshSignalReports() {
     const p = record.payload || {}, known = state.watchlist[`${p.exchange}:${p.ticker}`];
     return known?.koreanName ? { ...record, payload: { ...p, koreanName: known.koreanName } } : record;
   });
-  // Replay the existing signal log after restart/transient failures; do not copy raw payloads into a second queue.
-  const recoverable=records.filter(record=>record?.validation?.ok && record?.payload && state.sepaResearch["v3:"+signalAnalysisKey(record)]?.complete===false);
-  for (const record of [...SIGNAL_MARKETS.flatMap(market=>recentSignals(records,Date.now(),market)),...recoverable].filter(isSepaEligibleSignal)) {
-    const job=state.sepaResearch["v3:"+signalAnalysisKey(record)];
-    if (!job?.complete && !(job?.nextAttemptAt>Date.now())) signalReviewBatcher?.add(record);
-  }
   for (const market of SIGNAL_MARKETS) {
     // Keep existing US message IDs; namespace the other markets' report state.
     const prefix = market.id === "US" ? "" : `${market.id}:`;
     const recent = recentSignals(records, Date.now(), market);
-    const latest = new Map();
-    for (const r of recent.filter(r => ["관찰", "진입", "추매"].includes(signalCategory(r)))) latest.set(`${r.payload.exchange}:${r.payload.ticker}:${r.payload.timeframe}`, r);
-    const sepaRecords = [...latest.values()].sort((a: any, b: any) => Date.parse(b.receivedAt) - Date.parse(a.receivedAt)).slice(0, 10);
-    const sepaPages = sepaRecords.flatMap(record=>{
-      const cached=state.sepaAnalyses[signalAnalysisKey(record)];
-      return (cached?.version===3 ? formatSepaCards(cached,record) : [sepaSnapshot(record)]).map(card=>({card,record}));
-    });
-    const sepa = sepaPages.map(p=>p.card);
     const bundles = [
-      ["오늘의시그널", digestCards(records, "DAILY_4H", Date.now(), market)], ["4h리포트", digestCards(records, "240", Date.now(), market)],
-      ["sepa분석", sepa.length ? sepa : [{ color: 0x5865F2, title: "SEPA 사전점검", description: "최근 72시간의 관찰·진입·추매 신호를 기다립니다. 종합 등급은 자료 확인 전 산정하지 않습니다." }]],
       ["주간성과", performanceCards(records, "WEEK", Date.now(), market)],
       ["월간결산", performanceCards(records, "MONTH", Date.now(), market)],
     ];
@@ -2260,7 +1642,7 @@ async function refreshSignalReports() {
       const ids = [...(previous.ids || [])];
       // Persist each page immediately so a partial Discord failure does not duplicate the completed pages.
       for (let i = 0; i < cards.length; i++) {
-        const components=name==="sepa분석" && sepaPages[i] ? signalCardComponents(sepaPages[i].record) : [];
+        const components = [];
         const message = await editOrSend(channel, ids[i], { embeds: [cards[i]], components, allowedMentions: { parse: [] } });
         ids[i] = message.id;
         state.usSignalReports[reportKey] = { ids }; saveState();
@@ -2302,22 +1684,6 @@ function startSignalReports() {
   setInterval(refresh, 60_000).unref();
 }
 
-function startSignalReviewBatcher() {
-  if (!AI_SIGNAL_REVIEW_ENABLED && !WEBHOOK_ENABLED) return;
-  signalReviewBatcher = new SignalReviewBatcher(records => runSignalReviewBatch(records.filter(r => signalMarket(r) || AI_SIGNAL_REVIEW_ENABLED)), {
-    windowMs: AI_SIGNAL_REVIEW_BATCH_MS,
-    maxBatch: AI_SIGNAL_REVIEW_MAX_BATCH,
-    isolateRecords: true,
-    key: signalAnalysisKey,
-    onError: async (error) => {
-      console.error("AI 신호 검토 실패:", safeAiError(error));
-      const channel = findTextChannelByName(WEBHOOK_SYSTEM_CHANNEL);
-      if (channel) await channel.send(safeAiError(error));
-    },
-  });
-  console.log(`미국·국내·일본 SEPA 검토 활성 · 신호별 중복 제거·미완료 재처리 · 기존 토론 검토 ${AI_SIGNAL_REVIEW_ENABLED ? "ON" : "OFF"}`);
-}
-
 async function startWebhookReceiver() {
   if (!WEBHOOK_ENABLED) return;
   const token = loadOrCreateWebhookToken(path.join(ROOT, ".webhook-token"));
@@ -2325,13 +1691,13 @@ async function startWebhookReceiver() {
     token,
     healthCheck: () => {
       const executors = readAccountHealth(path.join(ROOT, ".runtime"));
-      return [...clients.values()].every(client => client.isReady()) && executors.healthy && (!ACCOUNT_NEUTRAL_SIGNAL_SERVER || executors.registered > 0);
+      return [...clients.values()].every(client => client.isReady()) && executors.healthy && executors.registered > 0;
     },
     logFile: path.resolve(ROOT, WEBHOOK_LOG_FILE),
     onProcessed: (record, { recovered }) => publishWebhookRecord(record, { replayOnly: recovered }),
   });
   await webhookService.listen(WEBHOOK_PORT, WEBHOOK_HOST);
-  console.log(`웹훅 수신기: http://${WEBHOOK_HOST}:${WEBHOOK_PORT}/webhook/<secret> (${!ACCOUNT_NEUTRAL_SIGNAL_SERVER && KIWOOM_ENABLED && KIWOOM_ENV === "mock" ? "모의주문 연결" : "계좌 중립 · 주문 분리"})`);
+  console.log(`웹훅 수신기: http://${WEBHOOK_HOST}:${WEBHOOK_PORT}/webhook/<secret> (계좌 중립 · 주문 분리)`);
 }
 
 function dueBriefingTime(clock, times, runs, nowMs, runningTimeoutMs) {
@@ -2339,6 +1705,7 @@ function dueBriefingTime(clock, times, runs, nowMs, runningTimeoutMs) {
   if (!time) return "";
   const previous = runs[`${clock.date}|${time}`];
   if (["COMPLETED", "SUPERSEDED"].includes(previous?.status)) return "";
+  if (previous?.status === "FAILED" && previous.attempts >= 2 && previous.retryRequested !== true) return "";
   const retryAt = previous?.status === "RUNNING" ? Date.parse(previous.startedAt) + runningTimeoutMs
     : previous?.status === "FAILED" ? Date.parse(previous.failedAt) + 300000 : 0;
   return retryAt > nowMs ? "" : time;
@@ -2364,31 +1731,42 @@ async function checkScheduledBriefing(now = new Date(), forceTime = "") {
 
   briefingInProgress = true;
   const startedAt = new Date().toISOString();
-  state.scheduledRuns[runKey] = { status: "RUNNING", startedAt };
+  const attempts = (state.scheduledRuns[runKey]?.attempts || 0) + 1;
+  state.scheduledRuns[runKey] = { status: "RUNNING", startedAt, attempts };
   for (const oldKey of Object.keys(state.scheduledRuns).sort().slice(0, -30)) delete state.scheduledRuns[oldKey];
   saveState();
   try {
-    const recoveryNote = recovery ? `예약 ${missedTimes.join("·")} 브리핑 지연 복구 · 실제 작성 ${actualTime} (${AUTO_BRIEFING_TIMEZONE}). 누락분을 최신 자료로 통합하며 과거 시점의 자료로 표현하지 않습니다.` : "";
-    await channel.send(recovery ? `⏰ **자동 시장 브리핑 지연 복구**\n${recoveryNote}` : `⏰ **${clock.time} 자동 시장 브리핑을 시작합니다.**`);
+    const recoveryNote = recovery ? `예약 ${missedTimes.join("·")} 브리핑 재작성 시작 · 시작 시각 ${actualTime} (${AUTO_BRIEFING_TIMEZONE}). 누락분을 최신 자료로 통합하며 과거 시점의 자료로 표현하지 않습니다. 아직 작성 완료는 아닙니다.` : "";
+    await channel.send(recovery ? `⏰ **미완료 시장 브리핑 재시도**\n${recoveryNote}` : `⏰ **${clock.time} 자동 시장 브리핑을 시작합니다.**`);
     const sourceContext = await briefingSourceContext(clock);
     delete state.sessions[sessionKey(PERSONAS[0].id, channel.id)];
     saveState();
-    const responses = await runGroupDiscussion(
+    let responses;
+    try { responses = await runGroupDiscussion(
       { channel },
-      `${recoveryNote}\n${sourceContext.prompt}\n\n추가 확인사항:\n${scheduledTopic(clock.time)}\n\n반드시 최신 웹 검색과 제공된 스냅샷을 함께 사용해 브리핑을 완성하세요. 확인되지 않은 수치를 추정하지 마세요.`,
+      `${recoveryNote}\n${scheduledTopic(clock.time)}\n서버 선조회 자료에 최근 신호·참고자료·공시와 공개 원문 추가 조사를 결합해 기존 네 장 브리핑을 완성하세요.`,
       {
         includeResearch: true,
         includeResearchImages: false,
-        dedupeResearch: true,
+        dedupeResearch: false,
         recentSignals: true,
         participants: [PERSONAS[0]],
         aiProfile: BRIEFING_AI_PROFILE,
         allowPeerMentions: false,
+        briefingContext: sourceContext.prompt,
+        briefingFacts: sourceContext.facts || [],
+        briefingEvidence: sourceContext.evidence,
+        briefingNotes: sourceContext.notes || "",
       },
-    );
-    if (!responses && sourceContext.fallback) await channel.send(sourceContext.fallback);
-    else if (!responses) throw new Error("완료된 자동 브리핑 응답이 없습니다.");
-    state.scheduledRuns[runKey] = { status: "COMPLETED", startedAt, completedAt: new Date().toISOString(), ...(recovery ? { recoveredTimes: missedTimes, actualTime } : {}) };
+    ); } catch(error) {
+      if(sourceContext.fallback) await sendChunks(channel,sourceContext.fallback,{parse:[]});
+      throw error;
+    }
+    if (!responses) {
+      if (sourceContext.fallback) await sendChunks(channel,sourceContext.fallback,{parse:[]});
+      throw new Error("완료된 자동 브리핑 응답이 없습니다.");
+    }
+    state.scheduledRuns[runKey] = { status: "COMPLETED", startedAt, attempts, completedAt: new Date().toISOString(), ...(recovery ? { recoveredTimes: missedTimes, actualTime } : {}) };
     for (const missed of missedTimes.filter(value => value !== time)) state.scheduledRuns[`${clock.date}|${missed}`] = { status: "SUPERSEDED", recoveredBy: runKey, completedAt: new Date().toISOString() };
     saveState();
     return true;
@@ -2396,6 +1774,7 @@ async function checkScheduledBriefing(now = new Date(), forceTime = "") {
     state.scheduledRuns[runKey] = {
       status: "FAILED",
       startedAt,
+      attempts,
       failedAt: new Date().toISOString(),
       error: String(error.message).slice(0, 300),
     };
@@ -2438,9 +1817,9 @@ async function checkTelegramCollection(now = new Date()) {
 function startTelegramScheduler() {
   if (!TELEGRAM_ENABLED) return;
   console.log(`Telegram 일일 수집: ${TELEGRAM_COLLECT_TIME} (${TELEGRAM_TIMEZONE})`);
-  void checkTelegramCollection().catch((error) => console.error("Telegram 일일 수집 실패:", error.message));
+  void checkTelegramCollection().catch(reportTelegramCollectionError);
   setInterval(() => {
-    void checkTelegramCollection().catch((error) => console.error("Telegram 일일 수집 실패:", error.message));
+    void checkTelegramCollection().catch(reportTelegramCollectionError);
   }, 60_000);
 }
 
@@ -2451,13 +1830,14 @@ function investorPortfolioRefreshRequested(text) {
 function investorPortfolioPrompt(secContext) {
   return [
     "투자 관점 AI가 공유할 최신 공개 포트폴리오 문맥을 작성하세요.",
+    "아래 SEC 명세는 서버가 방금 공식 원문에서 직접 수집한 자료입니다. 포함된 운용사의 13F를 다시 검색·조회하지 말고 이 자료를 그대로 요약하세요. 웹 조회는 제공되지 않은 별도 공시에만 사용하세요.",
     `갱신 대상은 ${INVESTOR_PORTFOLIO_PEOPLE.join(", ")}입니다. 레이 달리오, 빌 애크먼, 윌리엄 오닐, 제시 리버모어, 마크 미너비니, 크리스티안 쿨라메기는 현재 공개 포트폴리오 대상에서 제외하세요.`,
     "드러켄밀러는 아래 Duquesne SEC 전체 13F 명세를 최우선 근거로 사용하세요. 그 밖에는 Berkshire Hathaway(CIK 1067983), ARK Investment Management(CIK 1697748), Scion Asset Management(CIK 1649339), Soros Fund Management(CIK 1029160), Situational Awareness LP(CIK 2045724), Thiel Macro LLC(CIK 1562087)의 최신 SEC 13F-HR 정보표와 공식 자료만 사용하세요. 제출목록 페이지만 보고 멈추지 말고 최신 정보표 원문에서 상위 항목을 확인하세요.",
     "대화용 요약에는 각 인물의 최신 공식 공시에서 전체 포트폴리오 비중 1% 이상인 종목을 모두 공시가액 비중 내림차순으로 적으세요. 각 종목은 한국에서 통용되는 한글 회사명(티커) · 유형 · 비중 형식으로 한 줄에 표시하세요. 한글명이 확실하지 않으면 짧은 영문명(티커)을 사용하고 긴 법인명은 쓰지 마세요. 주식·콜·풋이 섞이면 유형을 구분하세요.",
     "낸시 펠로시는 House Clerk의 최신 Periodic Transaction Report(https://disclosures-clerk.house.gov/public_disc/ptr-pdfs/2026/20034836.pdf)를 기준으로 배우자 거래임을 표시하고 종목·거래유형·금액범위·거래일을 적으세요. 도널드 트럼프는 OGE의 최신 연례 재산공개 안내(https://www2.oge.gov/web/oge.nsf/Resources/Now%2BAvailable:%2BThe%2BPresident%E2%80%99s%2Band%2BVice%2BPresident%E2%80%99s%2Bcertified%2Bannual%2Bfinancial%2Bdisclosure%2Breports)와 연결된 보고서를 기준으로 공개된 자산·가액범위만 적으세요. 두 공시는 13F가 아니므로 보유비중을 계산하거나 완전한 실시간 포트폴리오라고 표현하지 마세요.",
     "피터 린치는 최신 공식 개인 포트폴리오가 확인되지 않으면 `최신 공식 공개 포트폴리오 확인 불가`로 표시하세요. 현재 피델리티·마젤란 펀드 보유 종목이나 과거 인터뷰 종목을 피터 린치 개인의 현재 보유로 바꾸지 마세요.",
     "운용사 공시를 개인의 실시간 보유로 표현하지 말고 보고일을 붙이세요. 13F는 지연된 미국 상장 롱·일부 옵션 공시이며 숏·현금·비상장 자산·공시 뒤 거래는 보여주지 않는다는 공통 한계는 상태판 맨 아래 한 번만 적으세요.",
-    "각 인물의 출처는 공식 링크 하나와 보고일만 60자 안팎으로 짧게 적고, 확인 불가하면 없다고 명시하세요. 현재 사실은 웹에서 다시 확인하세요.",
+    "각 인물의 출처는 공식 링크 하나와 보고일만 60자 안팎으로 짧게 적고, 확인 불가하면 없다고 명시하세요. 제공된 공시의 기준일을 현재 실시간 보유로 바꾸지 마세요.",
     "대화용 요약은 각 인물의 한국어 이름만 굵은 제목 한 줄로 쓰고 빈 줄을 넣은 뒤, 그 아래에 종목을 한 줄에 하나씩 불릿으로 나열하세요. 제목에 영어 이름이나 운용사명을 붙이지 마세요.",
     "인물별 구역은 Discord 메시지 한도인 4,000자 이내로 쓰세요. 1% 이상 종목만으로 한도를 넘는 인물은 비중이 낮은 종목부터 생략하고 끝에 생략 사실을 한 줄로 밝히세요.",
     secContext || "SEC 전체 13F 명세를 불러오지 못했습니다. 드러켄밀러의 특정 종목 보유 여부를 단정하지 마세요.",
@@ -2541,9 +1921,10 @@ async function checkInvestorPortfolioRefresh(now = new Date(), force = false) {
     saveState();
     const answer = (await runAi(
       PERSONAS[0],
-      investorPortfolioPrompt([secContext, public13fContext].filter(Boolean).join("\n\n")),
+      investorPortfolioPrompt(public13fContext),
       [],
       "investor-portfolio-refresh",
+      conversationVersion("investor-portfolio-refresh"), DEFAULT_AI_PROFILE, false,
     )).trim();
     if (!answer) throw new Error("투자자 포트폴리오 문맥이 비어 있습니다.");
     const muniAnswer = (await runAi(
@@ -2551,6 +1932,7 @@ async function checkInvestorPortfolioRefresh(now = new Date(), force = false) {
       muniPortfolioPrompt(research.context),
       [],
       "muni-portfolio-refresh",
+      conversationVersion("muni-portfolio-refresh"), DEFAULT_AI_PROFILE, false,
     )).trim();
     if (!muniAnswer) throw new Error("무니 포트폴리오 문맥이 비어 있습니다.");
     const institutionHoldings = await loadManager13fContexts([
@@ -2617,9 +1999,9 @@ function startInvestorPortfolioScheduler() {
   if (!INVESTOR_PORTFOLIO_ENABLED) return;
   console.log(`투자자 포트폴리오 갱신: ${INVESTOR_PORTFOLIO_REFRESH_DAYS}일마다 #${INVESTOR_PORTFOLIO_CHANNEL}`);
   console.log(`기관 포트폴리오 갱신: ${INVESTOR_PORTFOLIO_REFRESH_DAYS}일마다 #${INSTITUTION_PORTFOLIO_CHANNEL}`);
-  void checkInvestorPortfolioRefresh().catch((error) => console.error("투자자 포트폴리오 갱신 실패:", error.message));
+  void checkInvestorPortfolioRefresh().catch((error) => console.error("투자자 포트폴리오 갱신 실패:", safeAiError(error)));
   setInterval(() => {
-    void checkInvestorPortfolioRefresh().catch((error) => console.error("투자자 포트폴리오 갱신 실패:", error.message));
+    void checkInvestorPortfolioRefresh().catch((error) => console.error("투자자 포트폴리오 갱신 실패:", safeAiError(error)));
   }, 60 * 60 * 1000);
 }
 
@@ -2702,6 +2084,11 @@ async function handleMessage(persona, client, message, edited = false) {
   botRelayCount.set(message.channel.id, 0);
   const content = message.content.trim();
   if (!content) return;
+  const activationNotice = liveActivationNotice(content);
+  if (activationNotice) {
+    if (persona.id === PERSONAS[0].id) await message.reply(activationNotice);
+    return;
+  }
   if (content.startsWith("!alerts")) {
     if (persona.id !== PERSONAS[0].id) return;
     try {
@@ -2711,7 +2098,7 @@ async function handleMessage(persona, client, message, edited = false) {
         await message.reply(`${key} · 사용자가 확인한 활성 상태를 기록했습니다. 7일 후 재확인 대상으로 표시합니다.`);
         await syncAlertRegistryMessage();
       } else {
-        const report = alertEvidenceSummary(Object.values(state.alertRegistry), state.alertEvidence, new Date(), ["240"]);
+        const report = alertEvidenceSummary(Object.values(state.alertRegistry), state.alertEvidence, new Date(), ["1D"]);
         await message.reply({ content: `설정 대상 ${report.rows.length}개 · 활성 확인 ${report.verified}개\n수신 이력은 현재 활성 상태의 보장이 아닙니다.`,
           files: [{ name: "alert-status.json", attachment: Buffer.from(JSON.stringify(report, null, 2)) }] });
       }
@@ -2760,7 +2147,6 @@ async function handleMessage(persona, client, message, edited = false) {
   }
 
   if (parseBuyApprovalCommand(content).matched) {
-    if (!ACCOUNT_NEUTRAL_SIGNAL_SERVER && persona.id === PERSONAS[0].id) await handleBuyApprovalCommand(message, content);
     return;
   }
 
@@ -2826,14 +2212,7 @@ function registerBot(persona, client) {
     await handleMessage(persona, client, newMessage, true).catch(error => console.error("수정 메시지 처리 실패:", error.message));
   });
   client.on(Events.InteractionCreate, async (interaction: any) => {
-    await handleSepaButton(interaction,{
-      loadRecords:()=>{
-        const file=path.resolve(ROOT,WEBHOOK_LOG_FILE);
-        return fs.readFileSync(file,"utf8").split("\n").filter(Boolean).flatMap(line=>{try{return [JSON.parse(line)];}catch{return [];}});
-      },
-      getAnalysis:getSepaAnalysis,
-      formatCards:formatSepaCards,
-    });
+    if (interaction.isButton()) await interaction.reply({content:"이전 카드의 버튼은 더 이상 지원하지 않습니다. 최신 신호 카드를 확인하세요.",ephemeral:true});
 
   });
 }
@@ -2863,34 +2242,12 @@ function validateConfig() {
   if (WEBHOOK_ENABLED && (!Number.isInteger(WEBHOOK_PORT) || WEBHOOK_PORT < 1 || WEBHOOK_PORT > 65535)) {
     throw new Error("WEBHOOK_PORT가 올바르지 않습니다.");
   }
-  if (AI_SIGNAL_REVIEW_ENABLED && (!Number.isFinite(AI_SIGNAL_REVIEW_BATCH_MS) || AI_SIGNAL_REVIEW_BATCH_MS < 0 || AI_SIGNAL_REVIEW_BATCH_MS > 60_000)) {
-    throw new Error("AI_SIGNAL_REVIEW_BATCH_MS는 0~60000 범위여야 합니다.");
-  }
-  if (AI_SIGNAL_REVIEW_ENABLED && (!Number.isInteger(AI_SIGNAL_REVIEW_MAX_BATCH) || AI_SIGNAL_REVIEW_MAX_BATCH < 1 || AI_SIGNAL_REVIEW_MAX_BATCH > 50)) {
-    throw new Error("AI_SIGNAL_REVIEW_MAX_BATCH는 1~50 범위여야 합니다.");
-  }
-  if (!Number.isInteger(MAX_OPEN_POSITIONS) || MAX_OPEN_POSITIONS < 1 || MAX_OPEN_POSITIONS > 100) {
-    throw new Error("MAX_OPEN_POSITIONS는 1~100 범위의 정수여야 합니다.");
-  }
-  if (![PARTIAL_EXIT_1_RATIO, PARTIAL_EXIT_2_RATIO].every((ratio) => Number.isFinite(ratio) && ratio > 0 && ratio < 1)) {
-    throw new Error("PARTIAL_EXIT_1_RATIO와 PARTIAL_EXIT_2_RATIO는 0보다 크고 1보다 작아야 합니다.");
-  }
-  if (!Number.isInteger(BUY_APPROVAL_TTL_MINUTES) || BUY_APPROVAL_TTL_MINUTES < 1 || BUY_APPROVAL_TTL_MINUTES > 1440) {
-    throw new Error("BUY_APPROVAL_TTL_MINUTES는 1~1440 범위의 정수여야 합니다.");
-  }
-  if (!Number.isInteger(MY_PORTFOLIO_SYNC_MINUTES) || MY_PORTFOLIO_SYNC_MINUTES < 1 || MY_PORTFOLIO_SYNC_MINUTES > 1440) {
-    throw new Error("MY_PORTFOLIO_SYNC_MINUTES는 1~1440 범위의 정수여야 합니다.");
-  }
   if (!["OFF", "SHADOW", "PAPER_AUTO"].includes(TRADING_MODE)) {
     throw new Error("TRADING_MODE는 OFF, SHADOW, PAPER_AUTO 중 하나여야 합니다.");
   }
   if (KIWOOM_ENABLED && KIWOOM_ENV !== "mock") throw new Error("현재 키움 모의투자 환경만 지원합니다.");
   if (KIWOOM_ENABLED && (!process.env.KIWOOM_OVERSEAS_APP_KEY || !process.env.KIWOOM_OVERSEAS_SECRET_KEY)) {
-    throw new Error("자동 수량 미리보기에 키움 해외 모의투자 App Key와 App Secret이 필요합니다.");
-  }
-  if (PAPER_ORDER_TEST_ENABLED && (!/^\d{6}$/.test(PAPER_ORDER_TEST_SYMBOL)
-      || !process.env.KIWOOM_DOMESTIC_APP_KEY || !process.env.KIWOOM_DOMESTIC_SECRET_KEY)) {
-    throw new Error("국내 모의주문 테스트에는 6자리 종목코드와 국내 App Key/App Secret이 필요합니다.");
+    throw new Error("시세 조회에 키움 해외 모의투자 App Key와 App Secret이 필요합니다.");
   }
   try {
     new Intl.DateTimeFormat("en", { timeZone: AUTO_BRIEFING_TIMEZONE }).format();
@@ -2929,6 +2286,7 @@ async function main() {
     registerBot(persona, client);
   }
   await Promise.all(PERSONAS.map((persona) => clients.get(persona.id).login(process.env[persona.tokenEnv])));
+  startTradingController();
   await startWebhookReceiver();
   seedWatchlist();
   if (TRADINGVIEW_WATCHLIST_URL) {
@@ -2937,14 +2295,13 @@ async function main() {
     await syncWatchlistMessage();
   }
   startWatchlistScheduler();
-  seedAlertRegistry();
-  await checkAlertRegistrySync(new Date(), true).catch((error) => console.error("TradingView 알람설정 갱신 실패:", error.message));
-  startAlertRegistryScheduler();
-  startTradingController();
-  startMyPortfolioScheduler();
-  await startOrderStatusWatcher();
-  startScheduledPaperExitScheduler();
-  startSignalReviewBatcher();
+  startEarningsCalendarScheduler();
+  if (WEBHOOK_ENABLED) {
+    seedAlertRegistry();
+    await checkAlertRegistrySync(new Date(), true).catch((error) => console.error("TradingView 알람설정 갱신 실패:", error.message));
+    startAlertRegistryScheduler();
+  }
+  console.log(WEBHOOK_ENABLED ? "웹훅 신호 수신 모드" : "수동 진입·보유 청산 운영 · 공통 봇은 리서치 전용");
   startSignalReports();
   await notifySignalServerStartup();
   if (WEBHOOK_ENABLED) void startTunnelStartupNotifier();
@@ -2969,8 +2326,8 @@ async function selfTest() {
   assert.equal(tunnelChecks, 17, "Late tunnel startup must recover after the old retry limit");
   assert.equal(notices.length, 2, "Log pending once and recovered once, then stop polling");
   assert.match(notices[1], /복구 완료/);
-  if (JSON.stringify(agyArgs(undefined, "질문")) !== JSON.stringify(["--model", AGY_MODEL, "--mode", "plan", "--disable-slash-commands", "--output-format", "json", "--print-timeout", `${Math.ceil(AI_TIMEOUT_MS / 1000)}s`, "--print", "질문"])) throw Error("일반 AI 모델 설정 실패");
-  if (JSON.stringify(agyArgs({ model: "Gemini 3.1 Pro" }, "질문")) !== JSON.stringify(["--model", "Gemini 3.1 Pro", "--mode", "plan", "--disable-slash-commands", "--output-format", "json", "--print-timeout", `${Math.ceil(AI_TIMEOUT_MS / 1000)}s`, "--print", "질문"])) throw Error("심층 AI 모델 설정 실패");
+  if (JSON.stringify(agyArgs(undefined, "질문")) !== JSON.stringify(["--model", AGY_MODEL, "--mode", "plan", "--disable-slash-commands", "--log-file", "/dev/stderr", "--output-format", "stream-json", "--print-timeout", `${Math.max(1,Math.floor((AI_TIMEOUT_MS-10000)/1000))}s`, "--print", "질문"])) throw Error("일반 AI 모델 설정 실패");
+  if (JSON.stringify(agyArgs({ model: "Gemini 3.1 Pro" }, "질문")) !== JSON.stringify(["--model", "Gemini 3.1 Pro", "--mode", "plan", "--disable-slash-commands", "--log-file", "/dev/stderr", "--output-format", "stream-json", "--print-timeout", `${Math.max(1,Math.floor((AI_TIMEOUT_MS-10000)/1000))}s`, "--print", "질문"])) throw Error("심층 AI 모델 설정 실패");
   assert.deepEqual(modelChain({ model: "A", fallbackModels: ["B", "A", "C"] }), ["A", "B", "C", CODEX_FALLBACK_MODEL]);
   assert.equal(shouldFallbackToNextModel(new Error("HTTP 429 resource exhausted")), true);
   assert.equal(shouldFallbackToNextModel(new Error("invalid payload")), false);
@@ -2999,7 +2356,7 @@ async function selfTest() {
   if (alertItems.length !== 2 || alertItems[0].ticker !== "005930") throw new Error("알람설정 파서 실패");
   const alertRegistry = formatAlertRegistry(alertItems, new Date("2026-08-10T00:00:00Z"));
   if (!alertRegistry.includes("사용자가 선택한 웹훅 지표") || alertRegistry.includes("Lazy Alpha")) throw new Error("알람 지표 안내 일반화 실패");
-  if (!alertRegistry.includes("삼성전자 (005930)") || !alertRegistry.includes("Any alert() function call") || !alertRegistry.includes("4시간봉 (종목별 1개를 목표로 함")) throw new Error("알람설정 목록 실패");
+  if (!alertRegistry.includes("삼성전자 (005930)") || !alertRegistry.includes("Any alert() function call") || !alertRegistry.includes("일봉 (1D · 종목별 1개를 목표로 함")) throw new Error("알람설정 목록 실패");
   if (!alertRegistry.includes("**기타 (1)**\n\n- 삼성전자 (005930)")) throw new Error("알람설정 분야·종목 줄 분리 실패");
   const overseasOnlyAlerts = formatAlertRegistry(parseConfiguredAlerts("NASDAQ:NVDA=NVIDIA"));
   if (overseasOnlyAlerts.includes("국내 (0)") || !overseasOnlyAlerts.includes("미국 (1)")) throw new Error("알람설정 빈 국내 목록 숨김 실패");
@@ -3007,11 +2364,24 @@ async function selfTest() {
     { exchange: "NASDAQ", ticker: "NVDA", name: "NVIDIA", nextEarningsAt: Date.parse("2026-08-12T12:00:00Z") / 1_000 },
     { exchange: "NASDAQ", ticker: "META", name: "Meta Platforms", nextEarningsAt: null },
   ], new Date("2026-08-10T12:00:00Z"));
+  assert.equal(earningsSyncDue(new Date("2026-10-21T12:00:00Z"), "2026-10-16T10:20:00Z"), true);
+  assert.equal(earningsSyncDue(new Date("2026-10-21T12:00:00Z"), "2026-10-21T00:00:00Z"), false);
+  assert.equal(earningsSyncDue(new Date("2026-10-20T22:00:00Z"), ""), false);
+  assert.equal(earningsSyncDue(new Date("2026-10-21T12:00:00Z"), "invalid"), true);
+  const savedFetch = globalThis.fetch;
+  const savedEarningsTimestamp = state.earningsCalendarUpdatedAt;
+  try {
+    globalThis.fetch = async (url) => String(url).includes("/watchlists/")
+      ? new Response('<script type="application/prs.init-data+json">{"sharedWatchlist":{"list":{"symbols":["NASDAQ:NVDA"]}}}</script>')
+      : new Response("unavailable", { status: 503 });
+    await assert.rejects(fetchSharedWatchlist("https://tradingview.com/watchlists/1/"), /HTTP 503/);
+    assert.equal(state.earningsCalendarUpdatedAt, savedEarningsTimestamp, "failed reads must not mark stale data fresh");
+  } finally { globalThis.fetch = savedFetch; }
   if (!earningsCalendar.includes("2026-08-12 · 🟡 D-2 · 엔비디아 (NVDA)")
       || !earningsCalendar.includes("일정 미확인") || !earningsCalendar.includes("자동 주문 조건에는 사용하지 않습니다")) {
     throw new Error("어닝 캘린더 형식 실패");
   }
-  if (!earningsCalendar.includes("**알람 종목 어닝 캘린더 (2)**\n\n-")
+  if (!earningsCalendar.includes("**관심종목 어닝 캘린더 (2)**\n\n-")
       || !earningsCalendar.includes("**일정 미확인**\n\n- 메타 플랫폼스 (META)")) throw new Error("어닝 캘린더 제목·종목 줄 분리 실패");
   if (!isAlertRegistryQuestion("지금 알람 설정된 종목 뭐야?") || isAlertRegistryQuestion("오늘 시장 어때?")) throw new Error("알람설정 질문 식별 실패");
   const tunnel = activeNgrokTunnel({ tunnels: [{ proto: "https", public_url: "https://example.ngrok.app", config: { addr: "http://localhost:8787" } }] });
@@ -3026,7 +2396,6 @@ async function selfTest() {
   if (!parsedWatchlist.symbols.includes("NASDAQ:NVDA")) throw new Error("공유 관심종목 파서 실패");
   const parsedSections = watchlistSections(parsedWatchlist.symbols);
   if (parsedSections.get("NASDAQ:NVDA")?.country !== "미국" || parsedSections.get("NASDAQ:NVDA")?.category !== "하드웨어") throw new Error("공유 관심종목 구역 파서 실패");
-  if (!formatDailyJournal("2026-08-10", ["- BUY NVDA"]).embed.title.includes("모의매매 일지")) throw new Error("매매일지 형식 실패");
   if (PERSONAS.length !== 5 || new Set(PERSONAS.map((item) => item.id)).size !== 5) throw new Error("페르소나 설정 실패");
   const sharedContextPrompts = PERSONAS.map((persona) => personaPrompt(persona, "테스트"));
   if (sharedContextPrompts.some((prompt) => (prompt.match(/<shared-trading-context>/g) || []).length !== 1 || !prompt.includes("</shared-trading-context>"))) throw new Error("공통 매매 기준 주입 실패");
@@ -3100,16 +2469,12 @@ async function selfTest() {
       turnoverMillionKrw: 29644769, individualNetBuyBillionKrw: 11890,
       foreignNetBuyBillionKrw: 515, institutionNetBuyBillionKrw: -11875,
     }],
-  }, 1412.73);
+  });
   if (!closeSnapshot.includes("KOSPI 6,869.83 (-108.11, -1.55%)")
       || !closeSnapshot.includes("거래대금 29.64조원")
-      || !closeSnapshot.includes("원·달러 키움 계좌 환산환율 1,412.73원/USD")) {
+      || closeSnapshot.includes("계좌 환산환율")) {
     throw new Error("국내장 마감 스냅샷 포맷 실패");
   }
-  const scheduledExit = { status: "SCHEDULED", dueAt: "2026-08-12T00:00:00.000Z", expiresAt: "2026-08-12T06:30:00.000Z" };
-  if (scheduledPaperExitPhase(scheduledExit, new Date("2026-08-11T23:59:59.000Z")) !== "WAITING") throw new Error("예약 매도 대기 판정 실패");
-  if (scheduledPaperExitPhase(scheduledExit, new Date("2026-08-12T00:00:00.000Z")) !== "DUE") throw new Error("예약 매도 실행 판정 실패");
-  if (scheduledPaperExitPhase(scheduledExit, new Date("2026-08-12T06:30:00.000Z")) !== "EXPIRED") throw new Error("예약 매도 만료 판정 실패");
   const webhookSample = [
     JSON.stringify({ receivedAt: "2026-08-10T00:00:00.000Z", validation: { ok: true }, payload: { ticker: "AAPL", name: "Apple Inc", exchange: "NASDAQ", timeframe: "240", action: "CHECK", type: "셋업 형성 중", price: 200, conviction: "A" }, outcome: { signal: { signalCode: "SETUP_FORMING" } } }),
     JSON.stringify({ receivedAt: "2026-08-10T00:30:00.000Z", validation: { ok: true }, payload: { ticker: "NVDA", name: "NVIDIA", exchange: "NASDAQ", timeframe: "240", action: "BUY", type: "돌파 진입", price: 180, sl: 170, conviction: "A" }, outcome: { signal: { signalCode: "ENTRY_BREAKOUT" } } }),
@@ -3147,6 +2512,16 @@ async function selfTest() {
 }
 
 if (process.argv.includes("--self-test")) selfTest().catch(error => { console.error(error); process.exitCode = 1; });
+else if (process.argv.includes("--refresh-earnings-calendar")) {
+  const persona = PERSONAS[0];
+  const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+  clients.set(persona.id, client);
+  client.login(process.env[persona.tokenEnv])
+    .then(() => checkEarningsCalendarSync(new Date(), true))
+    .then(refreshed => { if (!refreshed) throw new Error("어닝 캘린더 미갱신 · URL 및 채널 확인 필요"); console.log("어닝 캘린더 갱신 완료 · 주문 연결 없음"); })
+    .catch(error => { console.error(error.message); process.exitCode = 1; })
+    .finally(() => client.destroy());
+}
 else if (process.argv.includes("--refresh-investor-portfolios")) {
   const persona = PERSONAS[0];
   const client = new Client({ intents: [GatewayIntentBits.Guilds] });

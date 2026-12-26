@@ -1,4 +1,5 @@
 "use strict";
+const { freshQuoteTime } = require("./quote-time");
 
 const crypto = require("node:crypto");
 const fs = require("node:fs");
@@ -67,7 +68,7 @@ function transientHttpStatus(status: number) {
 
 function serviceDelayResponse(data: any) {
   return data?.return_code !== 0
-    && /^\[2000\]\((?:RC9002:[\s\S]*|1:timeout)\)$/i.test(String(data?.return_msg || "").trim());
+    && /^\[2000\]\((?:RC9002:[\s\S]*|1:(?:timeout|Timeover response))\)$/i.test(String(data?.return_msg || "").trim());
 }
 
 class KiwoomClient {
@@ -159,7 +160,8 @@ class KiwoomClient {
         method: "POST",
         headers,
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(this.#timeoutMs),
+        // Mock order ACKs can be slower than quotes. Wait longer, never resend an uncertain write.
+        signal: AbortSignal.timeout(!retryTransient && this.#baseUrl === MOCK_BASE_URL ? Math.max(this.#timeoutMs, 30_000) : this.#timeoutMs),
       });
     } catch (error) {
       if (retryTransient && transientAttempt < 1) {
@@ -556,14 +558,11 @@ class KiwoomClient {
     if (!["ND", "NY", "NA"].includes(exchange) || !/^[A-Z0-9.-]{1,12}$/.test(symbol)) throw Error("미국 호가 조회 입력 오류");
     if (!["America/New_York", "Asia/Seoul"].includes(timeZone)) throw Error("호가 시간대 검증 필요");
     const data = await this.post("/api/us/mrkcond", { apiId: "usa20101", authorization: true, body: { stex_tp: exchange, stk_cd: symbol } });
-    const now = new Date(), local = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
-    const parts = Object.fromEntries(local.formatToParts(now).map(p => [p.type, p.value]));
-    const date = `${parts.year}${parts.month}${parts.day}`, time = `${parts.hour}:${parts.minute}`;
-    // Exchange timestamp, not HTTP receipt time, establishes freshness. Missing is not realtime.
-    if (String(data.dt) !== date || String(data.bid_tm) !== time) throw Error("현재 거래일·분의 호가 증빙 필요");
+    if (data.stk_cd !== symbol || data.stex_tp !== exchange) throw Error("호가 종목·거래소 불일치");
+    const observedAt = freshQuoteTime(data.dt, data.bid_tm, timeZone, Date.now(), true);
     const bid = toOptionalNumber(data.buy_1bid, "매수1호가", true), ask = toOptionalNumber(data.sel_1bid, "매도1호가", true);
     if (bid === null || ask === null || !(bid > 0) || !(ask >= bid)) throw Error("양방향 호가 누락 또는 역전");
-    return { bid, ask, currentPrice: Math.abs(toNumber(data.cur_prc, "현재가")), observedAt: Math.floor(now.getTime() / 60000) * 60000 };
+    return { bid, ask, currentPrice: Math.abs(toNumber(data.cur_prc, "현재가")), observedAt, source: "KIWOOM:usa20101", symbol, exchange };
   }
 
   async getUsOrderableCash({ exchange, symbol, price }: any = {}) {
@@ -706,7 +705,10 @@ class KiwoomClient {
       orderQuantity: toOptionalNumber(item.ord_qty, "과거 주문수량"), filledQuantity: toOptionalNumber(item.cntr_qty, "과거 체결수량"),
       remainingQuantity: toOptionalNumber(item.ord_remnq, "과거 잔량"), fillPrice: toNumber(item.cntr_uv, "과거 체결가"),
       date, orderTime: item.ord_time, brokerFillTime: item.cntr_time || null, filledAt: null,
-      brokerOrderType: String(item.frgn_trde_tp || ""), brokerStopPrice: toOptionalNumber(item.stop_pric, "STOP가격"),
+      // Historical live responses use labels, unlike the current-order API's codes.
+      // Exact observed labels only; unknown types remain unknown and fail validation.
+      brokerOrderType: ({ "Stop Market": "35", "지정가": "00" })[String(item.frgn_trde_tp || "")] || String(item.frgn_trde_tp || ""),
+      brokerStopPrice: toOptionalNumber(item.stop_pric, "STOP가격"),
       brokerLimitPrice: toOptionalNumber(item.ord_uv, "과거 주문단가"),
       rawStatus: item.ord_stat_nm, source: `KIWOOM:ust21150:${date}` }));
   }

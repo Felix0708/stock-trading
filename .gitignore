@@ -6,6 +6,7 @@ node_modules/
 !.env.account.example
 *.env
 docs/private/
+docs/incident-*.md
 docs/development-history.md
 docs/shared-trading-context.md
 state.json*

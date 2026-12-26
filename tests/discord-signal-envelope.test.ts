@@ -37,6 +37,9 @@ assert.deepEqual(decodeSignalEnvelope(encodeSignalEnvelope(waitRecord)).outcome.
 });
 assert(encodeSignalEnvelope({ ...record, risk: { verdict: "BUY_PENDING_APPROVAL" } }));
 assert.equal(encodeSignalEnvelope({ ...record, risk: { verdict: "NO_ACTION" } }), null);
+const observation = { ...record, payload: { ...record.payload, action: "CHECK", type: "과열 경고" },
+  outcome: { decision: "INFO_ONLY", signal: { signalCode: "OVERHEAT_WARNING" } }, risk: { verdict: "NO_ACTION" } };
+assert.equal(decodeSignalEnvelope(encodeSignalEnvelope(observation)).outcome.decision, "INFO_ONLY", "known observation crosses boundary without trading authority");
 assert.equal(decodeSignalEnvelope("Lazy Alpha"), null);
 assert.throws(() => decodeSignalEnvelope(`${encoded}broken`), /신호 봉투/);
 

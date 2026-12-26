@@ -3,7 +3,7 @@
 const { encodeSignalEnvelope, TRANSPORT_URL_PREFIX } = require("./discord-signal-envelope");
 const { formatInstrumentLabel } = require("../research/instrument-names");
 const { signalCategory, signalCard, signalCardComponents } = require("./us-signal-cards");
-const { signalMarket, marketChannelName } = require("../signals/signal-market");
+const { SIGNAL_CHANNELS, signalMarket, marketChannelName } = require("../signals/signal-market");
 
 const DECISION_LABELS = {
   ENTRY_CANDIDATE: "진입 검토",
@@ -49,7 +49,8 @@ function signalKind(record) {
 
 function targetSignalChannels(record) {
   const market = signalMarket(record);
-  return market ? [marketChannelName(market, signalCategory(record)), ...(market.transport && encodeSignalEnvelope(record) ? [market.transport] : [])] : [];
+  const display = SIGNAL_CHANNELS.length === 1 ? SIGNAL_CHANNELS[0] : signalCategory(record);
+  return market ? [marketChannelName(market, display), ...(market.transport && encodeSignalEnvelope(record) ? [market.transport] : [])] : [];
 }
 
 function targetSignalChannel(record) {
@@ -124,7 +125,7 @@ function signalEmbed(record, identity, orderLine) {
       `${signalPrice(payload.price, payload.exchange)} · SL ${signalPrice(payload.sl, payload.exchange)} · R/R ${display(payload.rr)}`,
     ].join("\n"), 1024),
     fields,
-    ...(envelope ? { author: { name: "자동주문 연동", url: `${TRANSPORT_URL_PREFIX}${envelope}` } } : {}),
+    ...(envelope ? { author: { name: risk.verdict === "NO_ACTION" ? "관찰정보 연동" : "자동주문 연동", url: `${TRANSPORT_URL_PREFIX}${envelope}` } } : {}),
     ...(record.receivedAt ? { timestamp: record.receivedAt } : {}),
   };
 }

@@ -1,4 +1,5 @@
 "use strict";
+const { freshQuoteTime } = require("./quote-time");
 
 const crypto = require("node:crypto");
 const fs = require("node:fs");
@@ -415,6 +416,13 @@ class KisClient {
     return exchangeRate;
   }
 
+  async getUsOrderableCash({ exchange, symbol, price }: any) {
+    if (!Number.isFinite(price) || price <= 0) throw Error("주문가능금액 가격 오류");
+    const result = await this.getUsCash({ exchange, symbol, price });
+    if (!Number.isFinite(result.usd) || result.usd < 0) throw Error("주문가능금액 미확인");
+    return { cash: result.usd, quantity: Math.floor(result.usd / price) };
+  }
+
   async getUsQuote({ exchange, symbol }: any) {
     const market = ({ NASD: "NAS", NYSE: "NYS", AMEX: "AMS" } as Record<string, string>)[this.kisExchange(exchange)];
     const result = await this.request("/uapi/overseas-price/v1/quotations/price", {
@@ -424,6 +432,60 @@ class KisClient {
     const currentPrice = number(result.output?.last);
     if (currentPrice <= 0) throw new Error("한투 미국주식 현재가 응답이 비어 있습니다.");
     return { exchange, symbol, currentPrice, previousClose: number(result.output?.base) };
+  }
+
+  // Returns a dated observation, NOT proof that the session has closed. The caller
+  // must check the exchange calendar before using it for a daily-close exit.
+  async getDomesticDailyClose({ exchange, symbol, date }: any) {
+    if (exchange !== "KRX" || !/^\d{6}$/.test(symbol || "") || !/^\d{8}$/.test(date || "")) throw Error("국내 일봉 조회 조건 오류");
+    const iso = `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6)}`;
+    const parsed = new Date(`${iso}T00:00:00Z`);
+    if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== iso) throw Error("국내 일봉 날짜 오류");
+    const result = await this.request("/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice", {
+      trId: "FHKST03010100", params: { FID_COND_MRKT_DIV_CODE: "J", FID_INPUT_ISCD: symbol,
+        FID_INPUT_DATE_1: date, FID_INPUT_DATE_2: date, FID_PERIOD_DIV_CODE: "D", FID_ORG_ADJ_PRC: "1" },
+    });
+    const rows = Array.isArray(result.output2) ? result.output2.filter((row: any) => row.stck_bsop_date === date) : [];
+    if (rows.length !== 1) throw Error("요청 날짜의 국내 일봉 종가 미확인");
+    const row = rows[0], close = number(row.stck_clpr), low = number(row.stck_lwpr), high = number(row.stck_hgpr), open = number(row.stck_oprc);
+    if (![close, low, high, open].every(n => n > 0) || low > Math.min(open, close) || high < Math.max(open, close)) throw Error("국내 일봉 가격 범위 오류");
+    return { exchange, symbol, date, close, source: "KIS:KRX:DAILY", adjusted: false, observedAt: Date.now() };
+  }
+
+  async getUsDailyClose({ exchange, symbol, date }: any) {
+    if (!/^[A-Z][A-Z0-9.-]{0,11}$/.test(symbol || "")) throw Error("미국 일봉 종목 오류");
+    const isoDate = /^(\d{4})(\d{2})(\d{2})$/.exec(date || "");
+    const parsed = isoDate && new Date(`${isoDate[1]}-${isoDate[2]}-${isoDate[3]}T00:00:00Z`);
+    if (!parsed || !Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10).replaceAll("-", "") !== date) throw Error("미국 일봉 날짜 오류");
+    const market = ({ NASD: "NAS", NYSE: "NYS", AMEX: "AMS" } as Record<string, string>)[this.kisExchange(exchange)];
+    if (!market) throw Error("미국 일봉 거래소 오류");
+    const result = await this.request("/uapi/overseas-price/v1/quotations/dailyprice", {
+      trId: "HHDFS76240000", params: { AUTH: "", EXCD: market, SYMB: symbol, GUBN: "0", BYMD: date, MODP: "0" },
+    });
+    if (result.output1?.rsym && ![`R${market}${symbol}`, `D${market}${symbol}`].includes(result.output1.rsym)) throw Error("한투 일봉 종목·거래소 불일치");
+    const rows = Array.isArray(result.output2) ? result.output2.filter((row: any) => row.xymd === date) : [];
+    if (rows.length !== 1) throw Error("요청 날짜의 한투 일봉 종가 미확인");
+    const row = rows[0], close = number(row.clos), low = number(row.low), high = number(row.high), open = number(row.open);
+    if (![close, low, high, open].every(n => n > 0) || low > Math.min(open, close) || high < Math.max(open, close)) throw Error("한투 일봉 가격 범위 오류");
+    return { exchange, symbol, date, close, source: `KIS:${market}:DAILY`, adjusted: false, observedAt: Date.now() };
+  }
+
+  async getUsOrderBook({ exchange, symbol, overnight = false }: any) {
+    if (this.environment !== "live") throw Error("한투 보조 호가는 실시간 실계좌 시세 전용입니다.");
+    if (!/^[A-Z0-9.-]{1,12}$/.test(symbol)) throw Error("미국 호가 종목 오류");
+    const markets: Record<string, string> = overnight ? { NASD: "BAQ", NYSE: "BAY", AMEX: "BAA" } : { NASD: "NAS", NYSE: "NYS", AMEX: "AMS" };
+    const market = markets[this.kisExchange(exchange)];
+    const result = await this.request("/uapi/overseas-price/v1/quotations/inquire-asking-price", {
+      trId: "HHDFS76200100", params: { AUTH: "", EXCD: market, SYMB: symbol },
+    });
+    const info = result.output1, book = result.output2;
+    // KIS returns D-prefixed US codes too; freshness comes from the quote clock, not this prefix.
+    if (info?.code !== symbol || ![`R${market}${symbol}`, `D${market}${symbol}`].includes(info?.rsym)) throw Error("한투 호가 종목·거래소 불일치");
+    // dymd/dhms are the domestic (Seoul) quote clock, including the daytime feed.
+    const observedAt = freshQuoteTime(info.dymd, info.dhms, "Asia/Seoul");
+    const bid = number(book?.pbid1), ask = number(book?.pask1), currentPrice = number(info.last);
+    if (!(bid > 0) || !(ask >= bid) || !(currentPrice > 0)) throw Error("한투 양방향 호가 누락 또는 역전");
+    return { bid, ask, currentPrice, observedAt, source: `KIS:${market}`, symbol, exchange };
   }
 
   async placeUsLimitOrder({ side, exchange, symbol, quantity, price, canSubmit }: any) {
@@ -473,12 +535,13 @@ class KisClient {
     throw new Error("한투 이력 조회 페이지 한도 초과");
   }
 
-  async getUsHistoricalExecutions({ date, symbol = "" }: any) {
+  async getUsHistoricalExecutions({ date, symbol = "", exchange = "ND" }: any) {
     if (!/^\d{8}$/.test(date) || (symbol && !/^[A-Z0-9.-]{1,12}$/.test(symbol))) throw new Error("이력 조회 날짜·종목 오류");
+    const venue = this.kisExchange(exchange);
     const rows = await this.getUsHistoryPages("/uapi/overseas-stock/v1/trading/inquire-ccnl", this.trId("VTTS3035R", "TTTS3035R"), {
       PDNO: this.environment === "mock" ? "" : symbol || "%", ORD_STRT_DT: date, ORD_END_DT: date, SLL_BUY_DVSN: "00", CCLD_NCCS_DVSN: "00",
-      OVRS_EXCG_CD: this.environment === "mock" ? "" : "NASD", SORT_SQN: "DS", ORD_DT: "", ORD_GNO_BRNO: "", ODNO: "", CTX_AREA_FK200: "", CTX_AREA_NK200: "" });
-    return rows.map(item => ({ orderNo: String(item.odno), symbol: item.pdno,
+      OVRS_EXCG_CD: this.environment === "mock" ? "" : venue, SORT_SQN: "DS", ORD_DT: "", ORD_GNO_BRNO: "", ODNO: "", CTX_AREA_FK200: "", CTX_AREA_NK200: "" });
+    return rows.filter(item => !symbol || item.pdno === symbol).map(item => ({ orderNo: String(item.odno), symbol: item.pdno,
       side: item.sll_buy_dvsn_cd === "01" ? "SELL" : item.sll_buy_dvsn_cd === "02" ? "BUY" : "",
       orderQuantity: executionNumber(item.ft_ord_qty ?? item.ord_qty), filledQuantity: executionNumber(item.ft_ccld_qty ?? item.tot_ccld_qty),
       remainingQuantity: executionNumber(item.nccs_qty), fillPrice: number(item.ft_ccld_unpr3 || item.avg_pric), date: String(item.ord_dt || ""),

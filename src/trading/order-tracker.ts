@@ -48,6 +48,13 @@ class OrderTracker {
     if (previous && ["requestId", "market", "environment", "symbol"].some((field) => order[field] && previous[field] && order[field] !== previous[field])) {
       storageKey = [orderNo, order.environment || "mock", order.market || "", order.requestId || order.symbol].join(":");
     }
+    const existing = state.orders[storageKey];
+    if (existing?.operatorClosure && existing.status === "CLOSED" && PENDING_STATUSES.has(order.status)) {
+      if (Number(order.filledQuantity || 0) > Number(existing.filledQuantity || 0)) {
+        throw new Error("관리 종료 주문에 추가 체결 증거가 있습니다. 명시적 대조가 필요합니다.");
+      }
+      return existing; // A query started before operator closure must not reopen it.
+    }
     const saved = {
       ...(state.orders[storageKey] || {}),
       ...order,

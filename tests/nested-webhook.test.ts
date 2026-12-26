@@ -97,6 +97,16 @@ assert.equal(transported.payload.sl_wide, p.sl_wide);
 assert.equal(calculateWebhookPositionPreview(transported, account).quantity, go.quantity);
 assert.equal(entryReferencePrice(record), 99);
 assert.equal(entryReferencePrice({ ...record, outcome: { decision: "ADD_CANDIDATE" } }), 100);
+for (const schema_ver of ["5.0", "5.1"]) {
+  for (const signalCode of ["ENTRY_STANDARD", "ENTRY_BREAKOUT", "ENTRY_AGGRESSIVE"]) {
+    assert.equal(entryReferencePrice({ ...record, payload: { ...p, schema_ver }, outcome: { decision: "ENTRY_CANDIDATE", signal: { signalCode } } }), 99);
+  }
+  for (const signalCode of ["MOMENTUM_BUY", "PEG_PULLBACK", "PEG_REBREAK", "RANGE_BUY", "UNKNOWN"]) {
+    const other = { ...record, payload: { ...p, schema_ver }, outcome: { decision: "ENTRY_CANDIDATE", signal: { signalCode } } };
+    assert.equal(entryReferencePrice(other), 100, "another strategy's old trigger must not cap this signal");
+    assert.equal(entryReferencePrice({ ...other, originalSignalPrice: 101, payload: { ...other.payload, price: 110 } }), 101);
+  }
+}
 assert.equal(effectiveStopPrice({ ...record, payload: { ...p, momentum_sl: 94 }, outcome: { signal: { signalCode: "MOMENTUM_BUY" } } }), 94);
 const daily = { ...record, payload: { ...p, timeframe: "D", htf: "W" } };
 assert((formatWebhookRecord(daily).transportEmbed || formatWebhookRecord(daily).embed).fields.some(f => f.name === "상위봉" && f.value.includes("주봉")));

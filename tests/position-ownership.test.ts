@@ -14,6 +14,11 @@ assert.deepEqual(manualOnlySymbols("intc, GOOGL,INTC"), ["INTC", "GOOGL"]);
 assert.throws(() => manualOnlySymbols("INTC,*"));
 assert.equal(manualOnly({ environment: "live", strategy: { manualOnlySymbols: ["INTC"] } }, "intc"), true);
 assert.equal(manualOnly({ environment: "mock", strategy: { manualOnlySymbols: ["INTC"] } }, "INTC"), false);
+assert.deepEqual(manualOnlySymbols(""), []);
+for (const symbol of ["GOOGL", "GOOG"]) {
+  assert.equal(manualOnly({ environment: "live", strategy: { manualOnlySymbols: manualOnlySymbols("") } }, symbol), false);
+  assert.equal(manualOnly({ environment: "live", strategy: { manualOnlySymbols: ["INTC"] } }, symbol), false);
+}
 assert.equal(normalizedSymbol("A005930"), "005930");
 assert.equal(sameTimeframe("D", "1D"), true);
 assert.equal(sameTimeframe("240", "4h"), true);

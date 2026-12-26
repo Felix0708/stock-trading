@@ -1,12 +1,12 @@
 "use strict";
 
-const SIGNAL_CHANNELS = ["오늘의시그널", "sepa분석", "4h리포트", "관찰", "진입", "추매", "관리", "청산", "모멘텀", "peg", "주간성과", "월간결산"];
+const SIGNAL_CHANNELS = ["시그널"];
 const SIGNAL_MARKETS = [
-  { id: "US", label: "미국", prefix: "미국", category: "🇺🇸 미국주식", currency: "$", zone: "America/New_York", transport: "미국-매매신호", legacy: "미국",
+  { id: "US", label: "미국", prefix: "미국", category: "📡 시그널", currency: "$", zone: "America/New_York", transport: "매매신호", legacy: "미국",
     exchanges: ["NASDAQ", "NYSE", "AMEX", "NYSEARCA", "ARCA", "ND", "NY", "NA", "BATS"] },
-  { id: "KR", label: "국내", prefix: "국장", category: "🇰🇷 국내주식", currency: "원", zone: "Asia/Seoul", transport: "국장-매매신호", legacy: "국장",
+  { id: "KR", label: "국내", prefix: "국장", category: "📡 시그널", currency: "원", zone: "Asia/Seoul", transport: "매매신호", legacy: "국장",
     exchanges: ["KRX", "KOSPI", "KOSDAQ"] },
-  { id: "JP", label: "일본", prefix: "일본", category: "🇯🇵 일본주식", currency: "엔", zone: "Asia/Tokyo", transport: "일본-매매신호", legacy: null,
+  { id: "JP", label: "일본", prefix: "일본", category: "📡 시그널", currency: "엔", zone: "Asia/Tokyo", transport: "매매신호", legacy: null,
     exchanges: ["TSE", "TSEJP", "JPX"] },
 ];
 

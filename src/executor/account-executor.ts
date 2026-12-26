@@ -1,19 +1,21 @@
 "use strict";
 
 const fs = require("node:fs");
+const { MODE_REASON, executionMode: parseExecutionMode, parseManagementCommand, planEntry, manualRecordBlock, prepareManualPlan } = require("./manual-exit-plans");
+const { prepareIndicatorUpdate, observeDailyStop } = require("./indicator-management");
 const { manualOnly } = require("../trading/position-ownership");
 const { higherTimeframeContext, entryReferencePrice } = require("../signals/nested-webhook");
-const { SELECTIVE, selectiveConfig, selectiveBroker, selectiveSessionOpen, selectiveWindow, selectivePrice, selectivePreview, compareCandidates, markSelectiveLoss } = require("../trading/selective-strategy");
+const { DAILY, selectiveStrategy, selectiveConfig, selectiveBroker, selectiveSessionOpen, selectiveWindow, rthBarClose, selectivePrice, selectiveSetupReason, selectivePreview, compareCandidates, markSelectiveLoss } = require("../trading/selective-strategy");
 const { signalMarket } = require("../signals/signal-market");
 const { createHash } = require("node:crypto");
 const { Client, GatewayIntentBits } = require("discord.js");
 const { syncAccountPortfolio, strategyComparison, formatStrategyComparisonMessage } = require("./account-portfolio");
-const { writeAccountHealth, healthReasons, accountPolicyDescription } = require("./account-health");
+const { writeAccountHealth, healthReasons, accountPolicyDescription, historicalMockReview } = require("./account-health");
 const { allocatedBuy, allocationRisk, chooseAccount, capAllocatedPreview, symbolKey } = require("./entry-allocation");
 const { evidenceFile, readEvidence, writeEvidence, collectBrokerEvidence, applyEvidence, validateStatement, reconciliationPlan, koreanDate, refreshAccountEquity, equityAccountRef, equityScopes } = require("./account-evidence");
 const { equityPerformance, importCashFlows } = require("./equity-performance");
-const { brokerStop, brokerExit, protectionReadiness, currentProtection, ensureProtection, releaseProtection, protectionReport } = require("./broker-protection");
-const { observeManagedTrail, managedExitRecord } = require("./managed-exits");
+const { brokerStop, brokerExit, protectionReadiness, currentProtection, currentTargets, ensureProtection, releaseTargets, releaseProtection, protectionReport } = require("./broker-protection");
+const { observeManagedTrail, managedExitRecord, managedStopPrice, managedStopQuote, dailyProtectionCoverage } = require("./managed-exits");
 const { formatLifecycleCard } = require("./signal-lifecycle");
 const { calendarNotices } = require("../trading/market-calendar");
 const { parseBuyApprovalCommand } = require("./buy-approval");
@@ -27,9 +29,12 @@ const { normalizedSymbol, normalizedTimeframe, sameTimeframe, emergencyExit, sig
 
 const { POLICY_VERSION, policyFingerprint, assertLivePolicy, entryTimingSummary } = require("../trading/policy-study");
 const {
+  SHARED_EXIT_POLICY,
   domesticSession,
   domesticSessionClock,
   isUsMarketClosedError,
+  isUsOrderSession,
+  isUsOvernightSession,
   nextOrderCheck,
   partialExitStage,
   protectedUsBuyLimit,
@@ -49,6 +54,16 @@ const MARKET_TRANSITION_RETRY_DELAYS_MS = [30_000, 2 * 60_000, 5 * 60_000, 15 * 
 
 function verificationDelayMs(attempts) {
   return VERIFICATION_RETRY_DELAYS_MS[Math.min(Math.max(Number(attempts) - 1, 0), VERIFICATION_RETRY_DELAYS_MS.length - 1)];
+}
+
+// Failed reads wait within the original signal deadline; they are not order rejections.
+async function verifiedAccountQuery(read) {
+  try { return await read(); }
+  catch (error) {
+    const failure: any = error instanceof Error ? error : new Error(String(error));
+    failure.accountVerificationFailed = true;
+    throw failure;
+  }
 }
 
 function marketTransitionRetryDelayMs(attempts) {
@@ -177,6 +192,7 @@ function queueSignalRecheck(receipts, broker, record, now = new Date(), { ownerR
 class SignalReceiptStore {
   file: string;
   state: any;
+  unknownNoticeJobs = new Set<string>();
 
   constructor(file, defaultAutoTrading = false) {
     this.file = file;
@@ -275,13 +291,28 @@ class SignalReceiptStore {
     this.write();
   }
 
-  attempt(brokerId, record, status = "") {
+  attempt(brokerId, record, status = "", error = null) {
     const key = `${brokerId}:${record.requestId}`;
     if (status) {
-      this.state.attempts[key] = { status, market: record.payload.exchange, symbol: record.payload.ticker };
+      const previous = this.state.attempts[key] || {};
+      this.state.attempts[key] = { ...previous, status, market: record.payload.exchange, symbol: record.payload.ticker,
+        ...(status === "SUBMITTING" ? { submittedAt: new Date().toISOString(), side: record.payload.action, firstError: undefined, failedAt: undefined } : {}),
+        ...(error && !previous.firstError ? { firstError: String(error.message || error).slice(0, 1000), failedAt: new Date().toISOString() } : {}) };
       this.write();
     }
     return this.state.attempts[key];
+  }
+
+  async notifyUnknownOnce(key, sendNotice) {
+    const notices = this.state.unknownOrderNotices ||= {};
+    if (notices[key] || this.unknownNoticeJobs.has(key)) return false;
+    this.unknownNoticeJobs.add(key);
+    try {
+      const message = await sendNotice();
+      notices[key] = { at: new Date().toISOString(), messageId: message?.id || null };
+      this.write();
+      return true;
+    } finally { this.unknownNoticeJobs.delete(key); }
   }
 
   putPending(record, messageId, ttlMs, brokerIds) {
@@ -326,10 +357,13 @@ class SignalReceiptStore {
     this.write();
   }
 
-  clearInvalidations(record) {
+  clearInvalidations(record, brokerId = null) {
     let removed = 0;
     for (const key of Object.keys(this.state.invalidations)) {
       const pending = this.state.invalidations[key];
+      if (brokerId && pending.brokerId !== brokerId) continue;
+      if (pending.record.strategyId === DAILY && record.outcome?.signal?.signalCode === "ENTRY_CONFIRMED"
+        && pending.record.payload.bar_time !== record.payload.bar_time) continue;
       if (pending.record?.payload?.exchange !== record.payload.exchange || pending.record?.payload?.ticker !== record.payload.ticker) continue;
       if (!emergencyExit(record) && !sameTimeframe(pending.record?.payload?.timeframe, record.payload.timeframe)) continue;
       if (!emergencyExit(record) && signalFamily(pending.record) !== signalFamily(record)) continue;
@@ -348,7 +382,8 @@ class SignalReceiptStore {
     const key = `${brokerId}:${record.requestId}`;
     this.state.deferred[key] = {
       key, brokerId, record, kind, queuedAt: now,
-      expiresAt: Number.isFinite(record.executionDeadline) ? Math.min(now + ttlMs, record.executionDeadline) : now + ttlMs,
+      expiresAt: record.strategyId === DAILY && record.payload.action === "BUY" && Number.isFinite(record.executionDeadline)
+        ? record.executionDeadline : Number.isFinite(record.executionDeadline) ? Math.min(now + ttlMs, record.executionDeadline) : now + ttlMs,
       lastAttemptMarketDate: "", verificationAttempts: 0,
       orderRetryAttempts: 0, orderRetrySessionKey: "", nextAttemptAt: now,
     };
@@ -465,7 +500,7 @@ class SignalReceiptStore {
     if (!order.partialExitStage) return;
     const key = this.partialExitKey(brokerId, order.market, order.symbol, order.partialExitStage);
     this.state.partialExits[key] = { status: "PENDING", orderNo: order.orderNo };
-    if (order.strategyId === SELECTIVE && order.partialExitStage === "TP2" && order.orderStyle !== "BROKER_TP") {
+    if (selectiveStrategy(order.strategyId) && order.partialExitStage === "TP2" && order.orderStyle !== "BROKER_TP") {
       this.state.partialExits[this.partialExitKey(brokerId, order.market, order.symbol, "TP1")] ||= { status: "SUPERSEDED_BY_TP2", orderNo: order.orderNo };
     }
     this.write();
@@ -480,10 +515,11 @@ class SignalReceiptStore {
     const key = this.partialExitKey(brokerId, order.market, order.symbol, order.partialExitStage);
     if (Number(order.filledQuantity || 0) > 0) this.state.partialExits[key] = { status: "EXECUTED", orderNo: order.orderNo };
     else if (["CANCELLED", "REJECTED", "EXPIRED"].includes(order.status)) {
-      delete this.state.partialExits[key];
+      // An old cancelled target must not erase a replacement order's reservation.
+      if (this.state.partialExits[key]?.orderNo === order.orderNo) delete this.state.partialExits[key];
       const firstKey = this.partialExitKey(brokerId, order.market, order.symbol, "TP1");
       const first = this.state.partialExits[firstKey];
-      if (order.strategyId === SELECTIVE && order.partialExitStage === "TP2" && first?.status === "SUPERSEDED_BY_TP2" && first.orderNo === order.orderNo) delete this.state.partialExits[firstKey];
+      if (selectiveStrategy(order.strategyId) && order.partialExitStage === "TP2" && first?.status === "SUPERSEDED_BY_TP2" && first.orderNo === order.orderNo) delete this.state.partialExits[firstKey];
     }
     else return;
     this.write();
@@ -500,6 +536,7 @@ class SignalReceiptStore {
   migratePartialExitStages(broker) {
     // Re-key only proven old trend trims; never relabel an ambiguous historical TP.
     for (const order of broker.tracker.list()) {
+      if (selectiveStrategy(order.strategyId) && order.partialExitPolicy === SHARED_EXIT_POLICY) continue;
       if (!["EXIT_PARTIAL_1", "EXIT_PARTIAL_2"].includes(order.signalCode) || !/^TP[12]$/.test(order.partialExitStage)) continue;
       const stage = order.signalCode === "EXIT_PARTIAL_1" ? "TREND_TRIM1" : "TREND_TRIM2";
       const key = this.partialExitKey(broker.id, order.market, order.symbol, order.partialExitStage);
@@ -522,6 +559,13 @@ class SignalReceiptStore {
     this.write();
   }
 
+  buysPaused() { return this.state.buysPaused === true; }
+
+  setBuysPaused(paused) {
+    this.state.buysPaused = paused;
+    this.write();
+  }
+
   write() {
     if (!this.file) return;
     const temporary = `${this.file}.tmp`;
@@ -531,10 +575,6 @@ class SignalReceiptStore {
     const directory = fs.openSync(require("node:path").dirname(this.file), "r");
     try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
   }
-}
-
-function csv(value) {
-  return new Set(String(value || "").split(",").map((item) => item.trim()).filter(Boolean));
 }
 
 function enabledBrokerIds(env = process.env) {
@@ -614,7 +654,7 @@ function approvedEntryVerdict(record) {
 
 function invalidationExitReason(pending, currentPrice, now = Date.now()) {
   if (Number.isFinite(currentPrice) && currentPrice <= pending.entryPrice * 0.97) return "진입가 대비 3% 이상 하락";
-  if (now >= pending.expiresAt) return "진입 무효 확인 30분 초과";
+  if (now >= pending.expiresAt) return pending.record.strategyId === DAILY ? "일봉 마감 후 30분까지 진입 확정 미수신" : "진입 무효 확인 30분 초과";
   return "";
 }
 
@@ -661,6 +701,10 @@ function accountCommand(content, executorName = "") {
   if (["!account import", "!계좌 증빙반영"].includes(text)) return "IMPORT_EVIDENCE";
   if (["!account protection", "!계좌 보호"].includes(text)) return "PROTECTION";
   const bangAuto = text.match(/^!(?:account|계좌)\s+(?:auto|자동매매)\s+(on|off|status|켜|꺼|상태)$/);
+  const buyMode = text.match(/^!(?:account|계좌)\s+(?:buy|매수)\s+(pause|resume|status|중지|재개|상태)$/)
+    || text.match(/^매수\s+(일시정지|중지|재개|상태)$/);
+  if (buyMode) return ["pause", "중지", "일시정지"].includes(buyMode[1]) ? "BUY_PAUSE"
+    : ["resume", "재개"].includes(buyMode[1]) ? "BUY_RESUME" : "BUY_STATUS";
   if (bangAuto) {
     if (["on", "켜"].includes(bangAuto[1])) return "AUTO_ON";
     if (["off", "꺼"].includes(bangAuto[1])) return "AUTO_OFF";
@@ -1046,15 +1090,15 @@ async function start() {
   if (!brokerIds.length) throw new Error("ACCOUNT_EXECUTOR_ENABLED=true와 사용할 증권사 설정이 필요합니다.");
   const readOnly = process.env.ACCOUNT_READ_ONLY === "true";
   const strategy = selectiveConfig();
-  if (strategy && (brokerIds.length !== 1 || brokerIds[0] !== "KIWOOM" || process.env.KIWOOM_ENV !== "live")) throw Error("선별 전략은 별도 키움 실계좌 실행기 전용입니다. 모의 설정을 덮어쓰지 마세요.");
-  if (strategy && (!process.env.ACCOUNT_SIGNAL_RECEIPT_FILE || !process.env.KIWOOM_ORDER_STATE_FILE || process.env.ACCOUNT_BROKER_PROTECTION !== "true")) throw Error("별도 실계좌 장부·STOP 설정 필요");
   const environments = brokerEnvironments(brokerIds);
+  const mockDaily = strategy?.id === DAILY && brokerIds.every(id => environments[id] === "mock");
+  if (strategy && !mockDaily && (brokerIds.length !== 1 || brokerIds[0] !== "KIWOOM" || process.env.KIWOOM_ENV !== "live")) throw Error("선별 전략은 별도 키움 실계좌 또는 일봉 모의계좌 전용입니다.");
+  if (strategy && !mockDaily && (!process.env.ACCOUNT_SIGNAL_RECEIPT_FILE || !process.env.KIWOOM_ORDER_STATE_FILE || process.env.ACCOUNT_BROKER_PROTECTION !== "true")) throw Error("별도 실계좌 장부·STOP 설정 필요");
+  if (mockDaily && process.env.ACCOUNT_ENTRY_ALLOCATION === "single") throw Error("일봉 모의계좌는 증권사별 독립 평가를 위해 mirror 배정을 사용하세요.");
   const approvedHash = policyFingerprint();
   assertLivePolicy(environments, readOnly, approvedHash);
   console.log(`정책 지문: ${approvedHash} · 주문 없는 후보 비교와 분리`);
-  const sourceChannelIds = csv(process.env.ACCOUNT_SOURCE_CHANNEL_IDS || process.env.KIS_SOURCE_CHANNEL_IDS);
-  const sourceBotIds = csv(process.env.ACCOUNT_SOURCE_BOT_IDS || process.env.KIS_SOURCE_BOT_IDS);
-  if (!sourceChannelIds.size || !sourceBotIds.size) throw new Error("신뢰할 Discord 원본 채널 ID와 봇 ID가 필요합니다.");
+  const { sourceChannelIds, sourceBotIds } = require("./manual-exit-plans").signalSubscriptions();
   const executorName = process.env.ACCOUNT_EXECUTOR_NAME || "기본 사용자";
   const accountLabel = executorName.endsWith("계좌") ? executorName : `${executorName} 계좌`;
   const receipts = new SignalReceiptStore(
@@ -1086,6 +1130,7 @@ async function start() {
     const overseasCredentials = kiwoomCredentials(environments.KIWOOM, "overseas");
     brokers.push({
       id: "KIWOOM", label: "키움", environment: environments.KIWOOM,
+      overnightSellEnabled: environments.KIWOOM === "live" && process.env.KIWOOM_OVERNIGHT_SELL_ENABLED === "true",
       strategy,
       protectionEnabled: environments.KIWOOM === "live" && process.env.ACCOUNT_BROKER_PROTECTION === "true",
       domesticClient: new KiwoomClient({ ...domesticCredentials, environment: environments.KIWOOM, timeoutMs: Number(process.env.KIWOOM_TIMEOUT_MS || (environments.KIWOOM === "mock" ? 10_000 : 5_000)) }),
@@ -1107,9 +1152,29 @@ async function start() {
       afterMarketExtended: process.env.KIS_LIVE_AFTER_MARKET_EXTENDED === "true",
       domesticClient: kis, overseasClient: kis, tracker: new OrderTracker(process.env.KIS_ORDER_STATE_FILE || "kis-orders.json") });
   }
+  const quoteEnv = process.env.ACCOUNT_QUOTE_ENV_FILE
+    ? require("node:util").parseEnv(fs.readFileSync(process.env.ACCOUNT_QUOTE_ENV_FILE, "utf8")) : process.env;
+  const dailyReader = client => request => request.exchange === "KRX" ? client.getDomesticDailyClose(request) : client.getUsDailyClose(request);
+  for (const broker of brokers) if (broker.id === "KIS") broker.dailyCloseSource = dailyReader(broker.overseasClient);
+  if ((strategy?.id === DAILY || process.env.ACCOUNT_EXECUTION_MODE === "manual-exits") && quoteEnv.KIS_LIVE_APP_KEY && quoteEnv.KIS_LIVE_APP_SECRET && quoteEnv.KIS_LIVE_ACCOUNT_NO) {
+    const quoteClient = new KisClient({ ...kisCredentials("live", quoteEnv), environment: "live", timeoutMs: 5000, rateLimitWaitMs: 1000 });
+    // Expose only a read function. The owning broker still owns every order/cancel.
+    for (const broker of brokers) {
+      broker.stopQuoteSource = request => quoteClient.getUsOrderBook(request);
+      broker.dailyCloseSource = dailyReader(quoteClient);
+    }
+    if (mockDaily) for (const broker of brokers) {
+      // Only replace the read method. All order/balance/cancel clients remain mock.
+      broker.overseasClient.getUsOrderBook = request => quoteClient.getUsOrderBook(request);
+    }
+  }
+  if (mockDaily) {
+    if (!quoteEnv.KIS_LIVE_APP_KEY || !quoteEnv.KIS_LIVE_APP_SECRET || !quoteEnv.KIS_LIVE_ACCOUNT_NO) throw Error("일봉 모의 비교용 실시간 읽기 전용 호가 연결 필요");
+    for (const broker of brokers) broker.strategy = { ...strategy, environment: "mock", id: DAILY };
+  }
   const runtime = createAccountRuntime({ brokers, receipts, client, readOnly, sourceChannelIds, trusted, targetGuildId, channels,
     maxAgeMs, maxOpenPositions, riskPolicy, ownerId, approvalTtlMs, deferredTtlMs, portfolioSyncMinutes,
-    executorName, accountLabel, errorReports });
+    executorName, accountLabel, errorReports, executionMode: parseExecutionMode(process.env.ACCOUNT_EXECUTION_MODE) });
   // Restore only exact request/action/instrument matches after environment validation; never guess a legacy entry timeframe.
   const eventFile = process.env.WEBHOOK_LOG_FILE || "webhook-events.jsonl";
   if (!readOnly && fs.existsSync(eventFile)) {
@@ -1125,7 +1190,11 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
   targetGuildId, channels, maxAgeMs = 30 * 60_000, maxOpenPositions = 5, riskPolicy = null, ownerId,
   approvalTtlMs = 30 * 60_000, deferredTtlMs = 5 * 24 * 60 * 60_000, portfolioSyncMinutes = 1440,
   executorName = "계좌", accountLabel = "계좌", errorReports = new Map(), trackingOptions = {}, enrichNames = enrichInstrumentNames,
-  entryAllocation = process.env.ACCOUNT_ENTRY_ALLOCATION === "single" }: any) {
+  entryAllocation = process.env.ACCOUNT_ENTRY_ALLOCATION === "single", executionMode = "signals" }: any) {
+  parseExecutionMode(executionMode);
+  const manualExits = executionMode === "manual-exits";
+  const modeBlock = (broker, record) => manualRecordBlock(broker, record, executionMode);
+  for (const broker of brokers) broker.executionMode = executionMode;
   receipts.state.environments ||= {};
   for (const broker of brokers) {
     if (readOnly) continue;
@@ -1154,6 +1223,7 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
   }
   const brokerQueues = new Map();
   const submitting = new Set();
+  const executingExits = new Set();
   const brokerCompletedAt = new Map(brokers.map(broker => [broker.id, Date.now()]));
   const scheduled = new Map();
   const stopMonitorOutages = new Map();
@@ -1339,6 +1409,21 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
   }
 
   const brokerAccountLabel = (broker) => `${broker.label} ${broker.environment === "live" ? "실계좌" : "모의계좌"}`;
+  function strategyState(broker) {
+    if (broker.environment !== "mock") return receipts.state.selective ||= {};
+    receipts.state.mockDaily ||= {};
+    return receipts.state.mockDaily[broker.id] ||= {};
+  }
+  function legacyMockExit(broker, record) {
+    if (broker.environment !== "mock" || broker.strategy?.id !== DAILY || record.payload.action !== "SELL") return false;
+    const owned = managedPosition(broker.tracker.list(), record.payload, "mock");
+    return owned.quantity > 0 && broker.tracker.list().find(o => o.requestId === owned.entryRequestId)?.strategyId !== DAILY;
+  }
+  function strategyWindow(broker, record) {
+    // A closing daily exit must survive until the next mock executable session.
+    return selectiveWindow(broker.environment === "mock" && broker.strategy?.id === DAILY && record.payload.action === "SELL"
+      ? { ...record, payload: { ...record.payload, action: "BUY" } } : record);
+  }
   const accountSummary = () => brokers.map(brokerAccountLabel).join(" + ");
 
   async function reportEquityStatus(broker, error = null) {
@@ -1377,12 +1462,13 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
   async function reportUnknownOrder(broker, record, error) {
     const action = record.payload.action === "BUY" ? "매수" : "매도";
     try {
-      await send(channels.execution, { text: [
+      await receipts.notifyUnknownOnce(`${broker.id}:${record.requestId}`, () => send(channels.execution, { text: [
         `⚠️ **${brokerAccountLabel(broker)} ${action} 주문 상태 확인 필요**`,
         `**종목**: ${formatInstrumentLabel(record.payload)}`,
-        "증권사 응답이 끊겨 주문 접수 여부를 확정할 수 없습니다.",
+        `최초 오류: ${receipts.attempt(broker.id, record)?.firstError || error.message}`,
+        "접수 여부 미확정 · 미접수나 체결 완료로 처리하지 않습니다.",
         "중복 주문 방지를 위해 자동 재주문을 차단했습니다. 증권사 주문내역을 확인해 주세요.",
-      ].join("\n") });
+      ].join("\n") }));
     } catch (notificationError) {
       console.error(`${broker.label} 주문 상태 알림 실패: ${notificationError.message}`);
     }
@@ -1422,11 +1508,10 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
         blocked: true, quantity: 0, skipStatus: "NO_ACTION", reason: saved.reason,
       } };
       const snapshots = [];
-      try {
-        for (const candidate of brokers.filter(b => b.environment === broker.environment)) {
-          snapshots.push({ broker: candidate, ...await rawPreviewFor(candidate, structuredClone(record)) });
-        }
-      } catch (error) { throw Object.assign(error, { accountVerificationFailed: true }); }
+      // Only the broker reads inside rawPreviewFor are classified as account-query failures.
+      for (const candidate of brokers.filter(b => b.environment === broker.environment)) {
+        snapshots.push({ broker: candidate, ...await rawPreviewFor(candidate, structuredClone(record)) });
+      }
       const totals = allocationRisk(record, snapshots, receipts);
       if (totals.blocked) return { label: broker.label, preview: totals };
       for (const s of snapshots) {
@@ -1455,32 +1540,33 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
   }
 
   async function rawPreviewFor(broker, record) {
+    const blockedMode = modeBlock(broker, record);
+    if (blockedMode) return { label: broker.label, preview: { blocked: true, quantity: 0, reason: blockedMode } };
+    if (record.payload?.action === "BUY" && receipts.buysPaused()) return { label: broker.label,
+      preview: { blocked: true, retryable: true, quantity: 0, reason: "매수·추매 일시정지 · 기존 보유 보호·매도 유지" } };
     if (manualOnly(broker, record.payload?.ticker)) return { label: broker.label,
       preview: { blocked: true, quantity: 0, reason: "수동 전용 종목 · 자동매매 제외" } };
+    const sizingRecord = structuredClone(record);
+    if (sizingRecord.risk?.verdict === "BUY_PENDING_APPROVAL") {
+      sizingRecord.risk.verdict = approvedEntryVerdict(sizingRecord);
+    }
+    if (selectiveBroker(broker) && record.payload.action === "BUY") {
+      const reason = selectiveSetupReason(sizingRecord, broker.strategy);
+      if (reason) return { label: broker.label, preview: { blocked: true, quantity: 0, reason } };
+    }
     if (record.payload?.action === "BUY" && broker.environment === "live") {
       const reason = protectionReadiness(broker, record.payload.exchange);
       if (reason) return { label: broker.label, preview: { blocked: true, quantity: 0, reason } };
     }
     const manualTools = require("../trading/manual-open-orders");
     const manualSnapshot = selectiveBroker(broker) && record.payload.action === "BUY" && broker.strategy.manualOrders?.length
-      ? await manualTools.manualOrderSnapshot(broker.overseasClient, broker.strategy.manualOrders, broker.tracker.list()) : null;
-    const sizingRecord = structuredClone(record);
-    if (sizingRecord.risk?.verdict === "BUY_PENDING_APPROVAL") {
-      sizingRecord.risk.verdict = approvedEntryVerdict(sizingRecord);
-    }
+      ? await verifiedAccountQuery(() => manualTools.manualOrderSnapshot(broker.overseasClient, broker.strategy.manualOrders, broker.tracker.list())) : null;
     const liveRiskPolicy = broker.environment === "live" && !selectiveBroker(broker) ? riskPolicy : null;
     const positionOnly = record.payload?.action === "SELL"
       && ["PAPER_EXIT", "PAPER_PARTIAL_EXIT"].includes(sizingRecord.risk?.verdict);
-    let ownAccount;
-    try {
-      ownAccount = await accountContext(broker, sizingRecord, maxOpenPositions, {
-        orders: broker.tracker.list(), riskPolicy: liveRiskPolicy, positionOnly,
-      });
-    } catch (error) {
-      const verificationError: any = error instanceof Error ? error : new Error(String(error));
-      verificationError.accountVerificationFailed = true;
-      throw verificationError;
-    }
+    const ownAccount = await verifiedAccountQuery(() => accountContext(broker, sizingRecord, maxOpenPositions, {
+      orders: broker.tracker.list(), riskPolicy: liveRiskPolicy, positionOnly,
+    }));
     if (selectiveBroker(broker) && record.payload.action === "BUY") {
       if (Object.entries(receipts.state.attempts).some(([key, a]: [string, any]) => key.startsWith(`${broker.id}:`) && ["SUBMITTING", "UNKNOWN"].includes(a.status))) {
         return { label: broker.label, preview: { blocked: true, retryable: true, quantity: 0, reason: "접수 불명 주문의 자금·자리 대조 후 신규 위험 허용" } };
@@ -1488,21 +1574,39 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
       const pendingOrder = pendingSymbolOrder(broker.tracker.list(), sizingRecord);
       if (pendingOrder) return { label: broker.label, preview: { blocked: true, retryable: true, quantity: 0, reason: "동일 종목 주문 결과 확인 중" } };
       const exchange = signalExchange(record.payload.exchange), symbol = record.payload.ticker;
-      const book = await broker.overseasClient.getUsOrderBook({ exchange, symbol, timeZone: broker.strategy.quoteTimeZone });
+      const book = await verifiedAccountQuery(() => broker.overseasClient.getUsOrderBook({ exchange, symbol, timeZone: broker.strategy.quoteTimeZone }));
       sizingRecord.originalSignalPrice ??= record.originalSignalPrice ?? record.payload.price;
       sizingRecord.payload.price = selectivePrice(sizingRecord, book);
-      const cash = await broker.overseasClient.getUsOrderableCash({ exchange, symbol, price: sizingRecord.payload.price });
-      const equity = await broker.overseasClient.getAccountEquity();
+      const cash = await verifiedAccountQuery(() => broker.overseasClient.getUsOrderableCash({ exchange, symbol, price: sizingRecord.payload.price }));
+      if (!(ownAccount.usdExchangeRate > 0) && broker.overseasClient.getUsdExchangeRate) {
+        ownAccount.usdExchangeRate = await verifiedAccountQuery(() => broker.overseasClient.getUsdExchangeRate());
+      }
+      // Account-wide equity is needed only for manual-order cash reservations, not sector sizing.
+      const equity = manualSnapshot ? await verifiedAccountQuery(() => broker.overseasClient.getAccountEquity()) : null;
       const instruments = broker.strategy.instruments;
-      const symbols = [symbol, ...ownAccount.usHoldings.map(h => h.code), ...broker.tracker.pending().filter(o => o.side === "BUY").map(o => o.symbol), ...(manualSnapshot?.pending || []).map(o => o.symbol)];
-      const metadataComplete = symbols.every(s => instruments[s]?.sector && Number.isFinite(Date.parse(instruments[s].verifiedAt))
-        && Date.now() - Date.parse(instruments[s].verifiedAt) >= 0 && Date.now() - Date.parse(instruments[s].verifiedAt) <= 30 * 86400000);
+      const instrument = instruments[symbol], verifiedAt = Date.parse(instrument?.verifiedAt);
+      // Sector and unrelated/manual holdings do not gate entry. Retain ETF product-review freshness.
+      const metadataComplete = Number.isFinite(verifiedAt) && verifiedAt <= Date.now()
+        && (instrument.kind !== "ETF" || Date.now() - verifiedAt <= 30 * 86400000);
       const stop = currentProtection(broker, receipts, record.payload);
+      const protectedPositions = {};
+      const checkedEntries = new Set();
       for (const o of broker.tracker.list().filter(o => o.entryType === "PAPER_ENTRY")) {
+        if (broker.environment === "mock" && o.strategyId !== DAILY) continue; // Legacy ownership is not adopted into daily risk/results.
         if (manualOnly(broker, o.symbol)) continue;
         const p = { exchange: o.market, ticker: o.symbol };
         const held = managedPosition(broker.tracker.list(), p, broker.environment);
         if (!held.quantity) continue;
+        if (checkedEntries.has(held.entryRequestId)) continue;
+        checkedEntries.add(held.entryRequestId);
+        if (broker.strategy.id === DAILY) {
+          try {
+            protectedPositions[held.entryRequestId] = await dailyProtectionCoverage(broker, receipts, p, ownAccount.usHoldings, !readOnly && receipts.autoTrading());
+          } catch (error) {
+            return { label: broker.label, preview: { blocked: true, retryable: true, quantity: 0, reason: `${o.symbol} 보호 확인 대기 · ${error.message}` } };
+          }
+          continue;
+        }
         const protection = currentProtection(broker, receipts, p);
         if (!protection || protection.status !== "ACCEPTED" || protection.cancelSubmitted || protection.remainingQuantity !== held.quantity
           || protection.protectionEntryId !== held.entryRequestId || !(Date.now() - Date.parse(protection.protectionVerifiedAt) < 60000)) {
@@ -1511,13 +1615,13 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
       }
       const orderableCash = manualSnapshot ? manualTools.cashAfterReservations(cash.cash, equity.cash, manualSnapshot.pending,
         broker.tracker.list(), (broker.strategy.costBps + broker.strategy.slippageBps) / 10000) : cash.cash;
-      Object.assign(ownAccount, { orderableCash, manualPending: manualSnapshot?.pending || [], totalAccountEquity: equity.equity, instruments, instrument: instruments[symbol], metadataComplete,
+      Object.assign(ownAccount, { orderableCash, manualPending: manualSnapshot?.pending || [], instrument, metadataComplete,
+        protectedPositions,
         protectionVerified: stop?.status === "ACCEPTED" && !stop.cancelSubmitted && Date.now() - Date.parse(stop.protectionVerifiedAt) < 60000 });
-      receipts.state.selective ||= {};
-      const preview = selectivePreview(sizingRecord, ownAccount, broker.tracker.list(), receipts.state.selective, broker.strategy);
+      const preview = selectivePreview(sizingRecord, ownAccount, broker.tracker.list(), strategyState(broker), broker.strategy);
       receipts.write();
       if (!preview.blocked) { record.originalSignalPrice = sizingRecord.originalSignalPrice; record.payload.price = sizingRecord.payload.price;
-        record.strategyId = SELECTIVE; record.strategyConfig = { costBps: broker.strategy.costBps, slippageBps: broker.strategy.slippageBps, quoteTimeZone: broker.strategy.quoteTimeZone,
+        record.strategyId = broker.strategy.id; record.strategyConfig = { id: broker.strategy.id, costBps: broker.strategy.costBps, slippageBps: broker.strategy.slippageBps, quoteTimeZone: broker.strategy.quoteTimeZone,
           manualOnlySymbols: broker.strategy.manualOnlySymbols,
           ...(manualSnapshot ? { manualOrders: broker.strategy.manualOrders, manualSnapshotDigest: manualSnapshot.digest } : {}) }; }
       return { label: broker.label, account: ownAccount, preview };
@@ -1571,6 +1675,15 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
 
   async function execute(broker, record, options = {}) {
     if (allocated(broker, record) || (selectiveBroker(broker) && record.payload.action === "BUY")) return serialBuy(() => executeTracked(broker, record, options));
+    if (selectiveBroker(broker) && record.payload.action === "SELL") {
+      const key = `${broker.id}:${symbolKey(record.payload)}`;
+      // Concurrent webhook/monitor exits share cancellations and stage state. Defer instead
+      // of queueing a nested monitor call that the current exit may itself be awaiting.
+      if (executingExits.has(key)) return { status: "DEFER_REQUIRED", verificationPending: true, reason: "같은 종목 청산 처리 중 · 완료 후 재확인" };
+      executingExits.add(key);
+      try { return await executeTracked(broker, record, options); }
+      finally { executingExits.delete(key); }
+    }
     return executeTracked(broker, record, options);
   }
 
@@ -1581,30 +1694,47 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
       progress(broker, record, result || { status: "NO_ACTION" });
       return result;
     } catch (error) {
+      if (broker.strategy?.id === DAILY && record.payload.action === "BUY" && (error.entryPriceDeferred || error.entryInvalidated)) {
+        const result = error.entryInvalidated ? { status: "CANCELLED", reason: error.message }
+          : { status: "DEFER_REQUIRED", verificationPending: true, reason: error.message, reasonCode: "ENTRY_PRICE_WAIT" };
+        progress(broker, record, result);
+        return result;
+      }
       progress(broker, record, { status: orderStatusUnknown(error) ? "UNKNOWN" : "DEFER_REQUIRED", reason: "계좌·주문 상태 재확인 필요" });
       throw error;
     }
   }
 
   async function executeOrder(broker, record, { manual = false } = {}) {
+    const blockedMode = modeBlock(broker, record);
+    if (blockedMode) return { status: "NO_ACTION", reason: blockedMode };
     if (manualOnly(broker, record.payload?.ticker)) return { status: "SKIPPED_MANUAL_ONLY", reason: "수동 전용 종목 · 자동매매 제외" };
+    if (record.payload?.action === "BUY" && receipts.buysPaused()) return { status: "DEFER_REQUIRED", reason: "매수·추매 일시정지" };
     if (!readOnlySignalAllowed(record, readOnly)) return null;
     const unsupported = unsupportedMarketResult(record);
     if (unsupported) return unsupported;
-    if (selectiveBroker(broker)) {
-      record.strategyId = SELECTIVE;
+    if (selectiveBroker(broker) && !legacyMockExit(broker, record)) {
+      record.strategyId = broker.strategy.id;
+      if (broker.strategy.id === DAILY && normalizedTimeframe(record.payload.timeframe) !== "1D") return { status: "SKIPPED_TIMEFRAME", reason: "일봉 전용 · 시간봉 불일치로 미적용" };
       if (record.risk?.verdict === "BUY_PENDING_APPROVAL" && receipts.autoTrading()) record.risk = { ...record.risk, verdict: approvedEntryVerdict(record) };
       if (record.payload.action === "BUY") {
         const window = selectiveWindow(record);
-        if (!window || Date.now() >= window.expires) return { status: "EXPIRED", reason: "RTH 확정봉/5분 유효시간 불충족" };
+        if (!window || Date.now() >= window.expires) return { status: "EXPIRED", reason: "RTH 확정봉 또는 전략 실행 유효시간 불충족" };
         record.executionDeadline = window.expires;
         if (Date.now() < window.opens) return { status: "DEFER_REQUIRED" };
-        if (!selectiveSessionOpen("BUY")) return { status: "DEFER_REQUIRED" };
+        if (!selectiveSessionOpen("BUY", Date.now(), broker.strategy.id, false, broker)) return { status: "DEFER_REQUIRED" };
+        const reason = selectiveSetupReason(record, broker.strategy);
+        if (reason) return { status: "BLOCKED", reason };
       }
       if (["LOCAL_LIVE_STOP", "LOCAL_TAKE_PROFIT"].includes(record.source)) {
-        if (!selectiveSessionOpen("SELL")) return { status: "DEFER_REQUIRED" };
-        const price = await currentSignalPrice(broker, record.payload);
-        if (record.source === "LOCAL_LIVE_STOP" && price > record.payload.sl) return { status: "NO_ACTION", reason: "손절 이탈 해소 · 보호 유지" };
+        const owned = managedPosition(broker.tracker.list(), record.payload, broker.environment);
+        if (!owned.quantity || owned.entryRequestId !== record.positionEntryRequestId) return { status: "NO_ACTION", reason: "청산 대상 사이클 종료 또는 변경" };
+        if (record.manualPlanRevision ? shouldDelayOrder(record, new Date(), broker)
+          : !selectiveSessionOpen("SELL", Date.now(), broker.strategy.id, broker.overnightSellEnabled, broker)) return { status: "DEFER_REQUIRED" };
+        const price = record.indicatorManaged && record.payload.exchange !== "KRX"
+          ? managedStopPrice(await managedStopQuote(broker, record.payload)) : await currentSignalPrice(broker, record.payload);
+        const latched = broker.tracker.list().find(o => o.requestId === owned.entryRequestId)?.localStopBreach;
+        if (record.source === "LOCAL_LIVE_STOP" && !latched && price > record.payload.sl) return { status: "NO_ACTION", reason: "손절 이탈 해소 · 보호 유지" };
         if (record.source === "LOCAL_TAKE_PROFIT" && price < record.targetPrice) return { status: "NO_ACTION", reason: "익절 목표 미도달 · 보호 유지" };
       }
     }
@@ -1614,6 +1744,18 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
       const reason = owned.quantity && positionSignalBlock(record, owned);
       if (reason) return { status: "SKIPPED_STRATEGY", reason };
     }
+    // Snapshot policy on new entries; adds/exits inherit the actual entry, never a webhook flag
+    // or a newly edited account setting. Existing positions keep their original exit rules.
+    if (selectiveBroker(broker)) {
+      const owned = managedPosition(broker.tracker.list(), record.payload, broker.environment);
+      const entry = broker.tracker.list().find(o => o.requestId === owned.entryRequestId);
+      record.partialExitPolicy = record.risk?.verdict === "PAPER_ENTRY" && !owned.quantity
+        ? broker.strategy.partialExitPolicy : entry?.partialExitPolicy;
+    } else record.partialExitPolicy = undefined;
+    const sharedTrim = record.partialExitPolicy === SHARED_EXIT_POLICY
+      && ["EXIT_PARTIAL_1", "EXIT_PARTIAL_2"].includes(record.outcome?.signal?.signalCode);
+    const stageState = () => receipts.state.partialExits[receipts.partialExitKey(broker.id,
+      record.payload.exchange, record.payload.ticker, partialExitStage(record))];
     if (reviewPositionChanged(broker, record)) return { status: "CANCELLED", reason: "재검토 대상 보유분 종료 또는 변경 · 옛 신호 주문 안 함" };
     if (record.source === "LOCAL_STOP_GUARD") {
       if (broker.environment !== "mock") return { status: "BLOCKED", reason: "로컬 자동 손절은 모의계좌 전용" };
@@ -1636,7 +1778,8 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
     try { currentProtection(broker, receipts, record.payload); } // Unknown STOP blocks ordinary orders, but is not their submission.
     catch (error) { throw Object.assign(new Error(error.message), { accountVerificationFailed: true }); }
     // A target notification must not cancel an already resting target and sell it again.
-    if (partialExitStage(record) && receipts.partialExitBlocked(broker.id, record)) {
+    if (partialExitStage(record) && receipts.partialExitBlocked(broker.id, record)
+      && !(sharedTrim && stageState()?.status === "PENDING")) {
       return { status: "NO_ACTION", reason: `${partialExitStage(record)} 이미 주문 대기/체결 · 중복 매도 없음` };
     }
     if (Object.entries(receipts.state.attempts).some(([key, a]: [string, any]) => key.startsWith(`${broker.id}:`) && ["SUBMITTING", "UNKNOWN"].includes(a.status)
@@ -1656,7 +1799,8 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
     if (shouldDelayOrder(record, new Date(), broker) && !requiresExistingPosition(record)) return { status: "DEFER_REQUIRED" };
     if (!shouldDelayOrder(record, new Date(), broker)) {
       try {
-        const quote = await currentSignalPrice(broker, record.payload);
+        const quote = record.indicatorManaged && record.payload.exchange !== "KRX"
+          ? managedStopPrice(await managedStopQuote(broker, record.payload)) : await currentSignalPrice(broker, record.payload);
         if (!Number.isFinite(quote) || quote <= 0) throw new Error("유효한 현재가 확인 실패");
         if (record.source === "LOCAL_STOP_GUARD" && (broker.environment !== "mock" || quote > record.payload.sl)) {
           return { status: "NO_ACTION", reason: "모의 손절 재확인 조건 해소 · 주문 없음" };
@@ -1678,6 +1822,15 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
       if (owned.quantity && (emergencyExit(record) || sameTimeframe(owned.timeframe, record.payload.timeframe))
         && (!Number.isFinite(Date.parse(record.receivedAt)) || Date.parse(record.receivedAt) >= owned.entryAt)) {
         try {
+          if (sharedTrim && receipts.partialExitBlocked(broker.id, record)) {
+            const saved = stageState();
+            const target = currentTargets(broker, receipts, record.payload).find(o => o.orderNo === saved?.orderNo
+              && o.partialExitStage === partialExitStage(record) && o.positionEntryRequestId === owned.entryRequestId);
+            if (!target) return { status: "DEFER_REQUIRED", verificationPending: true };
+            // Only cancel known native targets here. Keep the STOP while cancellation is uncertain.
+            if (!await releaseTargets(broker, receipts, record.payload, () => manual || receipts.autoTrading())) return { status: "DEFER_REQUIRED", verificationPending: true };
+            if (receipts.partialExitBlocked(broker.id, record)) return { status: "NO_ACTION", reason: "목표가 취소 확인 중 체결 · 같은 단계 추가 매도 없음" };
+          }
           if (!await releaseProtection(broker, receipts, record.payload, () => manual || receipts.autoTrading())) return { status: "DEFER_REQUIRED", verificationPending: true };
         } catch (error) { throw Object.assign(new Error(error.message), { accountVerificationFailed: true }); }
       }
@@ -1723,16 +1876,39 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
     submitting.add(submissionKey);
     try {
       order = await submitPaperOrder(record, {
-        enabled: true, environment: broker.environment, id: broker.id, afterMarketExtended: broker.afterMarketExtended,
+        enabled: true, environment: broker.environment, id: broker.id, afterMarketExtended: broker.afterMarketExtended, overnightSellEnabled: broker.overnightSellEnabled,
         domesticClient: broker.domesticClient, overseasClient: broker.overseasClient,
         tracker: broker.tracker, brokerLabel: brokerAccountLabel(broker),
         strategy: broker.strategy,
-        canSubmit: () => (manual || receipts.autoTrading()) && (!record.executionDeadline || Date.now() < record.executionDeadline) && !receipts.supersededEntry(broker.id, record),
+        stopQuoteSource: broker.stopQuoteSource,
+        canSubmit: () => {
+          if (modeBlock(broker, record)) return false;
+          const proof = record.positionPreview;
+          if (proof?.protectionValidUntil) {
+            const orders = broker.tracker.list();
+            const changed = proof.protectionChecks.some(check => {
+              try { currentProtection(broker, receipts, check); }
+              catch { return true; }
+              const held = managedPosition(orders, check, broker.environment);
+              const entry = orders.find(o => o.requestId === check.entryRequestId);
+              return held.entryRequestId !== check.entryRequestId || held.quantity !== check.quantity || entry?.localStopBreach
+                || (check.mode === "BROKER_STOP" && usSession() !== "REGULAR")
+                || entry?.reconciliationRequired || Math.max(held.stopPrice, entry?.requestedTrailStop || 0) > check.stopPrice
+                || orders.some(o => o.symbol === check.ticker && ["UNKNOWN", "SUBMITTING", "CANCEL_REQUESTED"].includes(o.status));
+            });
+            if (changed || Date.now() >= proof.protectionValidUntil
+              || !selectiveSessionOpen("SELL", Date.now(), broker.strategy.id, broker.overnightSellEnabled, broker)) {
+              throw Object.assign(new Error("보호 확인 만료·보유 변경 · 재검사 후 매수"), { accountVerificationFailed: true });
+            }
+          }
+          if (record.payload.action === "BUY" && receipts.buysPaused()) throw Object.assign(new Error("매수·추매 일시정지 · 송신 안 함"), { accountVerificationFailed: true });
+          return (manual || receipts.autoTrading()) && (!record.executionDeadline || Date.now() < record.executionDeadline) && !receipts.supersededEntry(broker.id, record);
+        },
         partialExit1Ratio: selectiveBroker(broker) ? 0.25 : Number(process.env.PARTIAL_EXIT_1_RATIO || 0.25),
         partialExit2Ratio: selectiveBroker(broker) ? 0.5 : Number(process.env.PARTIAL_EXIT_2_RATIO || 0.5),
       });
     } catch (error) {
-      receipts.attempt(broker.id, record, orderStatusUnknown(error) ? "UNKNOWN" : "RETRYABLE");
+      receipts.attempt(broker.id, record, orderStatusUnknown(error) ? "UNKNOWN" : "RETRYABLE", error);
       throw error;
     } finally { submitting.delete(submissionKey); }
     receipts.attempt(broker.id, record, order && order.status !== "BLOCKED" ? "ACCEPTED" : "BLOCKED");
@@ -1748,7 +1924,7 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
     if (order.partialExitStage) receipts.reservePartialExit(broker.id, order);
     progress(broker, record, order);
     let final = await trackPaperOrder(order, { domesticClient: broker.domesticClient, overseasClient: broker.overseasClient, tracker: broker.tracker, attempts: 5, delayMs: 2_000, ...trackingOptions,
-      canSubmit: () => (manual || receipts.autoTrading()) && (!record.executionDeadline || Date.now() < record.executionDeadline) && !receipts.supersededEntry(broker.id, record) });
+      canSubmit: () => !modeBlock(broker, record) && (record.payload.action !== "BUY" || !receipts.buysPaused()) && (manual || receipts.autoTrading()) && (!record.executionDeadline || Date.now() < record.executionDeadline) && !receipts.supersededEntry(broker.id, record) });
     receipts.reconcileTradeStage(broker.id, final);
     void requestOrderReports();
     if (orderNeedsPortfolioSync(final)) void requestPortfolioSync();
@@ -1787,6 +1963,17 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
   async function reconcileOrders(selected = brokers) {
     let portfolioChanged = false;
     for (const broker of selected) {
+      for (const { key, record, check } of await require("./unknown-order-check").inspectUnknownOrders(broker, receipts)) {
+        const notices = receipts.state.unknownOrderEvidenceNotices ||= {};
+        const summary = check.reason === "QUERY_FAILED" ? `증권사 대조 실패: ${check.error}`
+          : `주문일 ${check.date} 조회 · 같은 방향 주문 이력 ${check.historyOrderNos.length}건 · 미체결 ${check.openOrderNos.length}건 · 현재 보유 ${check.quantity}주`;
+        if (notices[key] === summary) continue;
+        try {
+          await send(channels.execution, { text: `🔎 **${brokerAccountLabel(broker)} 접수 불명 주문 대조**\n${formatInstrumentLabel(record.payload)}\n${summary}\n주문번호 미수신 건입니다. 조회 결과만으로 미접수를 확정하거나 재주문하지 않습니다. 접수 여부 확인 전까지 차단을 유지합니다.` });
+          notices[key] = summary;
+          receipts.write();
+        } catch (error) { await reportError("접수 불명 대조 결과 전송 실패", error, record); }
+      }
       let changes;
       try {
         changes = await reconcilePendingBrokerOrders(broker);
@@ -1798,8 +1985,8 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
         receipts.reconcileTradeStage(broker.id, current);
         if (orderNeedsPortfolioSync(current)) portfolioChanged = true;
       }
-      if (selectiveBroker(broker) && !readOnly && receipts.autoTrading() && selectiveSessionOpen("SELL")) {
-        for (const order of broker.tracker.pending().filter(o => !brokerExit(o) && o.strategyId === SELECTIVE
+      if (selectiveBroker(broker) && !readOnly && receipts.autoTrading() && selectiveSessionOpen("SELL", Date.now(), broker.strategy.id, broker.overnightSellEnabled, broker)) {
+        for (const order of broker.tracker.pending().filter(o => o.market !== "KRX" && !brokerExit(o) && selectiveStrategy(o.strategyId)
           && !manualOnly(broker, o.symbol) && !o.cancelSubmitted && o.status !== "UNKNOWN")) {
           let cancelDue = order.side === "SELL" && Date.now() - Date.parse(order.orderRequestedAt || order.createdAt) >= 30000;
           if (order.side === "BUY") {
@@ -1847,6 +2034,8 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
   }
 
   async function executeOrDefer(broker, record, { retry = false, manual = false, fromInbox = false } = {}) {
+    const blockedMode = modeBlock(broker, record);
+    if (blockedMode) { const result = { status: "NO_ACTION", reason: blockedMode }; progress(broker, record, result); return result; }
     if (manualOnly(broker, record.payload?.ticker)) {
       const result = { status: "SKIPPED_MANUAL_ONLY", reason: "수동 전용 종목 · 자동매매 제외" };
       progress(broker, record, result); return result;
@@ -1961,6 +2150,8 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
     for (const deferred of queued) {
       const broker = brokers.find((item) => item.id === deferred.brokerId);
       if (!broker) continue;
+      const blockedMode = modeBlock(broker, deferred.record);
+      if (blockedMode) { receipts.removeDeferred(deferred.key); progress(broker, deferred.record, { status: "NO_ACTION", reason: blockedMode }); continue; }
       if (manualOnly(broker, deferred.record.payload?.ticker)) {
         receipts.removeDeferred(deferred.key);
         progress(broker, deferred.record, { status: "SKIPPED_MANUAL_ONLY", reason: "수동 전용 종목 · 기존 예약도 실행 제외" });
@@ -2006,7 +2197,7 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
       try {
         const result = await execute(broker, record);
         if (result?.status === "DEFER_REQUIRED") {
-          if (result.verificationPending) receipts.markVerificationFailure(deferred.key, new Error("이전 주문 종료 확인 대기"), now.getTime());
+          if (result.verificationPending) receipts.markVerificationFailure(deferred.key, new Error(result.reason || "이전 주문 종료 확인 대기"), now.getTime());
           else receipts.markDeferredOrder(deferred.key);
           continue;
         }
@@ -2051,6 +2242,13 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
     if (signalExchange(payload.exchange) === "KRX") {
       return (await broker.domesticClient.getDomesticQuote({ symbol: payload.ticker })).currentPrice;
     }
+    if (payload.action === "SELL" && ((selectiveBroker(broker) && broker.strategy.id === DAILY)
+      || planEntry(broker, payload).entry?.manualExitPlan)) {
+      // A fallback can trigger a stop, but never masquerades as the owning broker's execution quote.
+      return managedStopPrice(await broker.overseasClient.getUsOrderBook({
+        exchange: signalExchange(payload.exchange), symbol: payload.ticker, timeZone: broker.strategy?.quoteTimeZone || "America/New_York",
+      }));
+    }
     return (await broker.overseasClient.getUsQuote({
       exchange: signalExchange(payload.exchange), symbol: payload.ticker,
     })).currentPrice;
@@ -2066,22 +2264,51 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
       const incident = stopMonitorOutages.get(outageKey) || { unresolved: new Set(), startedAt: Date.now(), recoveredAt: null, notified: false };
       const unresolved = incident.unresolved;
       const orders = broker.tracker.list();
-      if (selectiveBroker(broker) && receipts.state.selective?.initialBudgetKrw && selectiveSessionOpen("SELL")) {
+      if (!manualExits && selectiveBroker(broker) && strategyState(broker).initialBudgetKrw && selectiveSessionOpen("SELL", Date.now(), broker.strategy.id, broker.overnightSellEnabled, broker)) {
         try {
           const balances = broker.overseasClient.getUsBalances ? await broker.overseasClient.getUsBalances() : [await broker.overseasClient.getUsBalance()];
-          const cash = await broker.overseasClient.getUsCash();
-          markSelectiveLoss(orders, balances.flatMap(b => b.holdings), cash.usdExchangeRate, receipts.state.selective, broker.strategy);
+          const held = orders.find(o => o.strategyId === broker.strategy.id && o.entryType === "PAPER_ENTRY");
+          const cash = await broker.overseasClient.getUsCash({ exchange: held?.exchange || "ND", symbol: held?.symbol || "AAPL", price: held?.fillPrice || 1 });
+          const fx = cash.usdExchangeRate || (broker.overseasClient.getUsdExchangeRate && await broker.overseasClient.getUsdExchangeRate());
+          markSelectiveLoss(orders, balances.flatMap(b => b.holdings), fx, strategyState(broker), broker.strategy);
           receipts.write();
         } catch (error) { queryError ||= error; }
       }
-      const symbols = new Map(orders.filter(order => order.entryType).map(order => [`${order.market}:${order.symbol}`, order]));
+      const symbols = new Map(orders.filter(order => order.entryType && !order.managementRetired).map(order => [`${order.market}:${order.symbol}`, order]));
       for (const order of symbols.values() as Iterable<any>) {
         if (manualOnly(broker, order.symbol)) { unresolved.delete(`${order.market}:${order.symbol}`); continue; }
         const payload = { ticker: order.symbol, exchange: order.market, action: "SELL", koreanName: order.koreanName, name: order.name };
-        if (selectiveBroker(broker) && selectiveSessionOpen("SELL") && !readOnly && receipts.autoTrading()) {
+        if (!managedPosition(broker.tracker.list(), payload, broker.environment).quantity) {
+          unresolved.delete(`${order.market}:${order.symbol}`); continue;
+        }
+        const explicit = planEntry(broker, payload);
+        if (explicit.entry?.manualExitPlan) {
+          ownedCount++;
+          const key = `${order.market}:${order.symbol}`;
+          if (readOnly || !receipts.autoTrading()) continue;
+          const closed = shouldDelayOrder({ payload, risk: { verdict: "PAPER_EXIT" } }, new Date(), broker);
+          let dailyFailed = false;
+          try { await observeDailyStop(broker, explicit.entry); }
+          catch (error) { dailyFailed = true; queryError ||= error; unresolved.add(key); }
+          if ((payload.exchange === "KRX" || broker.environment === "mock") && closed) continue;
           try {
-            const target = managedExitRecord(broker, receipts, payload, await currentSignalPrice(broker, payload));
+            const account = await accountContext(broker, { payload }, maxOpenPositions, { positionOnly: true });
+            if (!Number.isSafeInteger(account.currentPositionQuantity) || account.currentPositionQuantity < explicit.position.quantity) throw Error("지정 관리 수량보다 실제 잔고가 적음 · 수동 매매/체결 대조 필요");
+            const book = payload.exchange === "KRX" ? null : await managedStopQuote(broker, payload);
+            const price = book ? managedStopPrice(book) : await currentSignalPrice(broker, payload);
+            if (!Number.isFinite(price) || price <= 0) throw Error("수동 관리 최신 가격 확인 필요");
+            checked++; if (!dailyFailed) unresolved.delete(key);
+            const target = managedExitRecord(broker, receipts, payload, price, Date.now(), book);
             if (target) await executeOrDefer(broker, target);
+          } catch (error) { queryError ||= error; unresolved.add(key); }
+          continue;
+        }
+        if (selectiveBroker(broker) && selectiveSessionOpen("SELL", Date.now(), broker.strategy.id, broker.overnightSellEnabled, broker) && !readOnly && receipts.autoTrading()) {
+          try {
+            const book = broker.strategy.id === DAILY ? await managedStopQuote(broker, payload) : null;
+            const price = book ? managedStopPrice(book) : await currentSignalPrice(broker, payload);
+            const target = managedExitRecord(broker, receipts, payload, price, Date.now(), book);
+            if (target && (broker.environment === "mock" || target.source === "LOCAL_LIVE_STOP" || !book?.source?.startsWith("KIS:"))) await executeOrDefer(broker, target);
           } catch (error) { queryError ||= error; }
         }
         if (broker.protectionEnabled && !shouldDelayOrder({ payload, risk: { verdict: "PAPER_EXIT" } }, new Date(), broker)) {
@@ -2107,8 +2334,31 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
         if (!owned.quantity) { unresolved.delete(symbolKey); continue; }
         ownedCount++;
         const marketClosed = shouldDelayOrder({ payload, risk: { verdict: "PAPER_EXIT" } }, new Date(), broker);
+        if (marketClosed && broker.environment === "live" && selectiveBroker(broker) && broker.strategy.id === DAILY && !readOnly && receipts.autoTrading()) {
+          if (!isUsOrderSession() && !isUsOvernightSession() && !isUsOvernightSession(new Date(), "KIS")) continue;
+          // Never infer overnight execution support from a quote. A fresh quote may
+          // latch an exit; the existing session gate still prevents order submission.
+          let stopPrice, book;
+          try {
+            book = await managedStopQuote(broker, payload);
+            stopPrice = managedStopPrice(book);
+          } catch (error) { queryError ||= error; unresolved.add(symbolKey); }
+          if (stopPrice !== undefined) {
+            checked++; unresolved.delete(symbolKey);
+            try {
+              const target = managedExitRecord(broker, receipts, payload, stopPrice, Date.now(), book);
+              if (target?.source === "LOCAL_LIVE_STOP") await executeOrDefer(broker, target);
+            } catch (error) { queryError ||= error; await reportError(`${broker.label} 손절 이탈 기록·청산 대기 실패`, error); }
+          }
+          const entry = broker.tracker.list().find(o => o.requestId === owned.entryRequestId);
+          if (entry && !entry.overnightCoverageNotified) {
+            await send(channels.system, { text: `⚠️ **${brokerAccountLabel(broker)} 시간외 보호 공백**\n${formatInstrumentLabel(payload)} · 현재 API 매도 가능 세션이 아닙니다. 최신 시세로 확인된 손절 이탈은 기록해 다음 매도 가능 세션에 잔량을 재확인합니다. 시세 미확인 구간의 이탈 감지·즉시 매도·손절가 체결은 보장하지 않습니다.` });
+            broker.tracker.record({ ...entry, overnightCoverageNotified: true });
+          }
+          continue; // Closed-session recovery must use fresh quotes, not an undated last price.
+        }
         // Finish a read-only recovery check even if the outage crossed market close.
-        // Outside trading hours, healthy accounts still make no stop-monitor requests.
+        // Daily local monitoring above does not imply overnight execution support.
         if (marketClosed && !stopMonitorOutages.has(outageKey)) continue;
         try {
           const account = await accountContext(broker, { payload }, maxOpenPositions, { positionOnly: true });
@@ -2124,7 +2374,8 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
           checked++;
           unresolved.delete(symbolKey);
           if (!marketClosed && price <= owned.stopPrice) {
-            if (broker.environment === "mock" && !readOnly && receipts.autoTrading() && owned.entryRequestId && owned.entryAt > 0) {
+            if (broker.environment === "mock" && !readOnly && receipts.autoTrading() && owned.entryRequestId && owned.entryAt > 0
+              && freshOrders.find(o => o.requestId === owned.entryRequestId)?.strategyId !== DAILY) {
               const entry = freshOrders.find(item => item.requestId === owned.entryRequestId);
               const previous = freshOrders.filter(item => item.source === "LOCAL_STOP_GUARD"
                 && item.positionEntryRequestId === owned.entryRequestId);
@@ -2174,10 +2425,12 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
   }
 
   async function checkInvalidations(now = new Date(), selected = brokers) {
+    if (manualExits) return;
     if (!receipts.autoTrading()) return;
     for (const pending of receipts.listInvalidations().filter(item => selected.some(broker => broker.id === item.brokerId))) {
       const broker = brokers.find((item) => item.id === pending.brokerId);
-      if (broker && selectiveBroker(broker)) { receipts.removeInvalidation(pending.key); continue; }
+      if (broker && selectiveBroker(broker) && broker.strategy.id !== DAILY) { receipts.removeInvalidation(pending.key); continue; }
+      if (broker && manualOnly(broker, pending.record.payload.ticker)) { receipts.removeInvalidation(pending.key); continue; }
       if (!broker) {
         receipts.removeInvalidation(pending.key);
         continue;
@@ -2186,7 +2439,9 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
       let reason = invalidationExitReason(pending, currentPrice, now.getTime());
       if (!reason) {
         try {
-          currentPrice = await currentSignalPrice(broker, pending.record.payload);
+          currentPrice = broker.strategy?.id === DAILY
+            ? managedStopPrice(await broker.overseasClient.getUsOrderBook({ exchange: signalExchange(pending.record.payload.exchange), symbol: pending.record.payload.ticker, timeZone: broker.strategy.quoteTimeZone }))
+            : await currentSignalPrice(broker, pending.record.payload);
           reason = invalidationExitReason(pending, currentPrice, now.getTime());
         } catch (error) {
           await reportError(`${broker.label} 진입 무효 가격 조회 실패`, error, pending.record);
@@ -2209,6 +2464,7 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
       record.requestId = pending.guardRequestId;
       record.receivedAt = now.toISOString();
       record.source = "ENTRY_INVALIDATION_GUARD";
+      if (broker.strategy?.id === DAILY) delete record.executionDeadline; // New verified exit, not a replay of the expired intake window.
       record.payload.action = "SELL";
       record.payload.type = reason;
       if (Number.isFinite(currentPrice)) record.payload.price = currentPrice;
@@ -2222,7 +2478,20 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
   }
 
   async function processLifecycle(record, lifecycleBrokers = brokers) {
-    if (lifecycleBrokers.every(selectiveBroker) && ["WAIT", "KEEP", "REVIEW_PARTIAL_EXIT"].includes(record.risk?.verdict)) return true;
+    if (lifecycleBrokers.every(b => selectiveBroker(b) && b.strategy.id !== DAILY) && ["WAIT", "KEEP", "REVIEW_PARTIAL_EXIT"].includes(record.risk?.verdict)) return true;
+    if (lifecycleBrokers.every(b => b.strategy?.id === DAILY)) {
+      const code = record.outcome?.signal?.signalCode || "UNKNOWN";
+      if (["MOMENTUM_BUY", "MOMENTUM_SELL"].includes(code)) {
+        record.risk = { ...record.risk, reason: "모멘텀 별도 전략 · 전용 SL/TP 운영 승인 전 검토 알림, 추세 보유와 혼용 안 함" };
+        return true; // The shared signal card records both accounts; do not send duplicate per-broker notices.
+      }
+      if (["PULLBACK_TIMING", "PEG_PULLBACK", "PEG_REBREAK"].includes(code) || record.outcome?.decision === "INFO_ONLY") {
+        record.risk = { ...record.risk, reason: ["PULLBACK_TIMING", "PEG_PULLBACK", "PEG_REBREAK"].includes(code)
+          ? "지표 타점 정보 반영 · 독립 신규 진입 지시 아님, 기존 유효 후보만 가격 재검사"
+          : "지표 관찰 정보 반영 · 확정 매매 신호로 승격하지 않음" };
+        return true; // The persisted signal card is the observation record; no second watchlist.
+      }
+    }
     if (record.risk?.verdict === "WAIT") {
       let stored = 0;
       for (const broker of lifecycleBrokers) {
@@ -2230,27 +2499,40 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
         if (!account.hasExistingPosition) continue;
         const owned = managedPosition(broker.tracker.list(), record.payload, broker.environment);
         if (!owned.quantity || !sameTimeframe(owned.timeframe, record.payload.timeframe) || positionSignalBlock(record, owned)) continue;
+        if (broker.strategy?.id === DAILY && broker.tracker.list().find(o => o.requestId === owned.entryRequestId)?.signalBarTime !== record.payload.bar_time) continue;
         const entryPrice = owned.averagePrice || record.outcome?.state?.entrySignalPrice || record.payload.price;
         if (!Number.isFinite(entryPrice) || entryPrice <= 0) continue;
         const invalidation = receipts.putInvalidation(broker.id, record, entryPrice);
+        if (broker.strategy?.id === DAILY) {
+          const close = rthBarClose(record.payload.bar_time, record.payload.timeframe);
+          if (!close) { receipts.removeInvalidation(invalidation.key); continue; }
+          invalidation.expiresAt = close + 30 * 60_000;
+        }
         invalidation.entryRequestId = owned.entryRequestId;
         receipts.write();
         stored += 1;
       }
       await send(channels.system, { text: stored
-        ? `⏳ **진입 무효 감시 시작**\n**종목**: ${formatInstrumentLabel(record.payload)}\n30초 간격 -3% 감시 · 확인/만료 대기 · 30분 초과 시 전량청산`
+        ? `⏳ **진입 무효 감시 시작**\n**종목**: ${formatInstrumentLabel(record.payload)}\n30초 간격 -3% 감시 · 확인/만료 대기 · ${record.strategyId === DAILY ? "일봉 마감 후" : "무효 수신 후"} 30분 초과 시 전량청산 대상`
         : `ℹ️ **진입 무효 수신**\n**종목**: ${formatInstrumentLabel(record.payload)}\n보유 계좌가 없어 감시를 시작하지 않았습니다.` });
       return true;
     }
     if (record.risk?.verdict === "KEEP") {
-      receipts.clearInvalidations(record);
-      await send(channels.system, { text: `✅ **진입 확정**\n**종목**: ${formatInstrumentLabel(record.payload)}\n진입 무효 감시를 해제하고 보유를 유지합니다.` });
+      let cleared = 0;
+      for (const broker of lifecycleBrokers) cleared += receipts.clearInvalidations(record, broker.id);
+      await send(channels.system, { text: `✅ **진입 확정 수신**\n**종목**: ${formatInstrumentLabel(record.payload)}\n${cleared ? "일치하는 진입 무효 감시를 해제했습니다." : "일치하는 진입 무효 감시 없음 · 보유 상태 변경 없음."}` });
       return true;
     }
     if (record.risk?.verdict === "REVIEW_PARTIAL_EXIT") {
       const timeframe = normalizedTimeframe(record.payload.timeframe);
       for (const broker of lifecycleBrokers) {
         const account = await accountContext(broker, record, maxOpenPositions);
+        if (broker.strategy?.id === DAILY) {
+          const owned = managedPosition(broker.tracker.list(), record.payload, broker.environment);
+          account.currentPositionQuantity = sameTimeframe(owned.timeframe, record.payload.timeframe)
+            && owned.family === "TREND" ? owned.quantity : 0;
+          account.hasExistingPosition = account.currentPositionQuantity > 0;
+        }
         const advice = momentumExitRecommendation(account, record.payload);
         const range = advice?.range ? `${advice.range[0] * 100}~${advice.range[1] * 100}%` : "판단 보류";
         const suggested = advice?.ratio === null || !advice ? "수익률 확인 필요"
@@ -2273,7 +2555,7 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
       return true;
     }
     if (record.risk?.verdict === "PAPER_EXIT" && record.outcome?.decision === "EXIT_IF_FILLED") {
-      receipts.clearInvalidations(record);
+      for (const broker of lifecycleBrokers) receipts.clearInvalidations(record, broker.id);
     }
     return false;
   }
@@ -2282,6 +2564,7 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
     if (!await acceptsOwnerMessage(message, [channels.order])) return false;
     const command = parseBuyApprovalCommand(message.content);
     if (!command.matched) return false;
+    if (manualExits) { await message.reply(MODE_REASON); return true; }
     if (readOnly) {
       await message.reply("읽기 전용 계좌 점검 중이므로 주문 승인을 실행하지 않습니다.");
       return true;
@@ -2345,11 +2628,13 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
     if (!record || !readOnlySignalAllowed(record, readOnly)) return;
     const receivedAt = new Date(record.receivedAt).getTime();
     if (!Number.isFinite(receivedAt) || Date.now() - receivedAt > maxAgeMs || receivedAt > Date.now() + 60_000) return;
-    const window = brokers.some(selectiveBroker) && record.payload.action === "BUY" ? selectiveWindow(record) : null;
+    const windows = brokers.filter(b => selectiveBroker(b)).map(b => strategyWindow(b, record)).filter(Boolean);
+    const window = windows.length ? { expires: Math.max(...windows.map(w => w.expires)) } : null;
     const item = receipts.receive(record, message.id, Math.max(maxAgeMs, window ? window.expires - receivedAt : 0));
     if (item) {
       // New exits invalidate queued buys immediately, even while that broker is waiting for an API response.
-      for (const broker of brokers) {
+      for (const broker of manualExits ? [] : brokers) {
+        if (broker.strategy?.id === DAILY && normalizedTimeframe(record.payload.timeframe) !== "1D") continue;
         const invalidated = selectiveBroker(broker) && ["ENTRY_INVALIDATED", "ENTRY_EXPIRED"].includes(record.outcome?.signal?.signalCode);
         receipts.rememberExit(broker.id, invalidated ? { ...record, payload: { ...record.payload, action: "SELL" }, risk: { verdict: "PAPER_EXIT" } } : record);
       }
@@ -2366,26 +2651,49 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
   async function processInboxBroker(item, broker) {
     if (item.completed.includes(broker.id)) return;
     const record = structuredClone(item.reviewRecords?.[broker.id] || item.record);
+    if (manualExits || planEntry(broker, record.payload).entry?.manualExitPlan) {
+      progress(broker, record, { status: "NO_ACTION", reason: MODE_REASON });
+      receipts.completeBroker(item, broker.id); return;
+    }
+    if (broker.strategy?.id === DAILY && normalizedTimeframe(record.payload.timeframe) !== "1D" && !legacyMockExit(broker, record)) {
+      progress(broker, record, { status: "SKIPPED_TIMEFRAME", reason: "일봉 전용 · 시간봉 불일치로 미적용" });
+      receipts.completeBroker(item, broker.id); return;
+    }
     if (manualOnly(broker, record.payload?.ticker)) {
       progress(broker, record, { status: "SKIPPED_MANUAL_ONLY", reason: "수동 전용 종목 · 자동매매 제외" });
       receipts.completeBroker(item, broker.id); return;
     }
     if (selectiveBroker(broker) && record.risk?.verdict === "BUY_PENDING_APPROVAL" && receipts.autoTrading()) record.risk = { ...record.risk, verdict: approvedEntryVerdict(record) };
+    if (selectiveBroker(broker) && !legacyMockExit(broker, record)) record.strategyId = broker.strategy.id;
+    if (broker.strategy?.id === DAILY && ["ENTRY_INVALIDATED", "ENTRY_EXPIRED"].includes(record.outcome?.signal?.signalCode)
+      && record.risk?.verdict === "PAPER_EXIT") {
+      const owned = managedPosition(broker.tracker.list(), record.payload, broker.environment);
+      if (owned.quantity && broker.tracker.list().find(o => o.requestId === owned.entryRequestId)?.signalBarTime !== record.payload.bar_time) {
+        progress(broker, record, { status: "NO_ACTION", reason: "다른 진입 봉의 무효·만료 알림 · 현재 보유 청산 안 함" });
+        receipts.completeBroker(item, broker.id); return;
+      }
+    }
+    if (broker.strategy?.id === DAILY && record.payload.action === "CHECK" && record.outcome?.signal?.signalCode === "ENTRY_EXPIRED"
+      && record.risk?.verdict === "PAPER_EXIT") record.payload.action = "SELL"; // v7: CHECK label, confirmed cancellation means exit if filled.
     const unsupported = unsupportedMarketResult(record);
     if (unsupported) {
       progress(broker, record, unsupported);
       receipts.completeBroker(item, broker.id);
       return;
     }
-    const selectedWindow = selectiveBroker(broker) && record.payload.action === "BUY" ? selectiveWindow(record) : null;
+    const selectedWindow = selectiveBroker(broker) && (record.payload.action === "BUY"
+      || (broker.strategy.id === DAILY && record.payload.action === "SELL")) ? strategyWindow(broker, record) : null;
     const expiresAt = selectedWindow?.expires ?? item.reviewRecords?.[broker.id]?.executionDeadline
       ?? Math.min(item.expiresAt, Date.parse(record.receivedAt) + maxAgeMs);
-    if (selectedWindow) {
+    if (selectedWindow && record.payload.action === "SELL" && Date.now() < selectedWindow.opens) return;
+    if (selectedWindow && record.payload.action === "BUY") {
       receipts.state.selectiveBatches ||= {};
       const batchKey = `${broker.id}:${record.payload.bar_time}`;
       // Recompute from the original receipt: old next-session batches must not revive expired signals.
-      receipts.state.selectiveBatches[batchKey] = Math.min(receipts.state.selectiveBatches[batchKey] ?? Infinity,
-        Math.max(selectedWindow.opens, Date.parse(record.receivedAt)) + 60000);
+      receipts.state.selectiveBatches[batchKey] = broker.strategy.id === DAILY
+        ? Math.max(selectedWindow.opens, Date.parse(record.receivedAt))
+        : Math.min(receipts.state.selectiveBatches[batchKey] ?? Infinity,
+          Math.max(selectedWindow.opens, Date.parse(record.receivedAt)) + 60000);
       receipts.write();
       if (Date.now() < Math.min(receipts.state.selectiveBatches[batchKey], expiresAt)) return;
     }
@@ -2498,10 +2806,59 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
 
   async function processOwnerCommand(message) {
     if (!await acceptsOwnerMessage(message, [channels.system, channels.order])) return false;
+    let management;
+    try { management = parseManagementCommand(message.content); }
+    catch (error) { await message.reply(error.message); return true; }
+    if (management) {
+      if (management.action === "list") {
+        const lines = brokers.flatMap(broker => broker.tracker.list().filter(o => o.manualExitPlan && !o.managementRetired).flatMap(o => {
+          const { position, entry } = planEntry(broker, { ticker: o.symbol, exchange: o.market });
+          return position.quantity && entry?.requestId === o.requestId
+            ? [`${broker.id} ${broker.environment} ${o.market}:${o.symbol} · 관리 잔량 ${position.quantity}주 · 손절 ${position.stopPrice}${o.manualExitPlan.indicator ? " (일봉 종가)" : " (장중 가격)"} · TP1 ${o.target1 || "미제공"} · TP2 ${o.target2 || "미제공"}${o.manualExitPlan.indicator ? ` · 단계 ${JSON.stringify(o.manualExitPlan.indicator.stages)}` : " · 단일 목표 전량 청산"}${o.localStopBreach ? " · 손절 이탈 확인/청산 대기" : ""}`] : [];
+        }));
+        await message.reply([`수동 지정 보유 · 서버 감시 ${!readOnly && receipts.autoTrading() ? "ON" : "OFF"}`, ...(lines.length ? lines : ["등록된 관리 보유 없음"]), "등록 수량만 관리합니다. 증권사 STOP 등록을 뜻하지 않습니다."].join("\n"));
+        return true;
+      }
+      if (readOnly || !manualExits) { await message.reply("읽기 전용이 아닌 manual-exits 실행기에서만 관리 계획을 변경합니다."); return true; }
+      const broker = brokers.find(b => b.id === management.brokerId && b.environment === management.environment);
+      if (!broker) { await message.reply("이 실행기에 연결된 증권사·계좌 환경이 아닙니다."); return true; }
+      await brokerWork(broker, async () => {
+        let stored = false;
+        try {
+          const account = management.action === "remove" ? null
+            : await accountContext(broker, { payload: management.payload }, maxOpenPositions, { positionOnly: true });
+          const price = management.action === "remove" ? null : management.payload.exchange === "KRX"
+            ? await currentSignalPrice(broker, management.payload) : managedStopPrice(await managedStopQuote(broker, management.payload));
+          if (management.action === "indicator" && (!Number.isSafeInteger(account?.currentPositionQuantity) || account.currentPositionQuantity < planEntry(broker, management.payload).position.quantity)) throw Error("실제 잔고·관리 수량 대조 필요");
+          const saved = management.action === "indicator"
+            ? prepareIndicatorUpdate(broker, receipts, management.payload, management.indicator, message.id, Date.now(), account, price)
+            : prepareManualPlan(broker, receipts, management, account, price, message.id);
+          broker.tracker.record(saved);
+          stored = true;
+          for (const deferred of receipts.listDeferred().filter(d => d.brokerId === broker.id && d.record.positionEntryRequestId === saved.requestId)) {
+            if (management.action === "remove" || deferred.record.manualPlanRevision !== saved.manualExitPlan.revision) receipts.removeDeferred(deferred.key);
+          }
+          await message.reply(management.action === "indicator"
+            ? `${broker.id} ${broker.environment} ${saved.market}:${saved.symbol} 확정 일봉 정보 적용\n손절 ${saved.stopPrice} (정규장 일봉 종가 미만) · TP1 ${saved.target1 || "미제공"} · TP2 ${saved.target2 || "미제공"}\n1차 잔량 25%, 2차 남은 잔량 50%. 14선·21선과 단계 공유, 실제 체결 수량 기준 중복 방지. 비율은 계좌 운영값입니다. 새 트레일링 값은 지표 정보를 다시 등록해야 갱신됩니다. 감시 ${receipts.autoTrading() ? "ON" : "OFF"}.`
+            : management.action === "remove"
+            ? `${broker.id} ${broker.environment} ${saved.market}:${saved.symbol} 관리 해제 · 주식 매도/증권사 주문 취소 없음`
+            : `${broker.id} ${broker.environment} ${saved.market}:${saved.symbol} 관리 ${management.action === "add" ? "등록" : "수정"}\n지정 잔량 ${planEntry(broker, management.payload).position.quantity}주 · 손절 ${saved.stopPrice} · 목표 ${saved.target1}\n두 가격 중 먼저 확인되는 조건에 지정 잔량 전량 청산. 자동매수·추매·임의 손절 변경 없음. 서버 감시 ${receipts.autoTrading() ? "ON · 다음 감시부터 적용" : "OFF · !account auto on 필요"}. 프로그램 종료 시 감시도 멈춥니다.`);
+        } catch (error) { await message.reply(`${stored ? "관리 계획은 저장됨 · 후속 처리/응답 실패. !account manage list로 확인하세요" : "관리 계획 미변경"}: ${error.message}`); }
+      });
+      return true;
+    }
     const command = accountCommand(message.content, executorName);
     if (!command) return false;
     if (command === "HELP") {
+      await message.reply('확정 일봉 지표 등록·갱신: `!account indicator KIWOOM live NASDAQ:종목 {"date":"YYYY-MM-DD","timeframe":"1D","confirmed":true,"basis":"ENGINE","sl":손절가,"tp1":1차목표,"tp2":2차목표}`\n최초 관리 등록은 `"quantity":관리수량` 추가. 새 트레일링은 `"trail":가격`, 확정 14선/21선/최종청산은 `"event":"PARTIAL_1"`/`"PARTIAL_2"`/`"FINAL"`. 사진만 올렸다고 자동 적용되지는 않습니다. 기존 manage add/update는 별도의 단일 목표 전량 청산 방식입니다.');
+      await message.reply("수동 보유 관리: `!account manage list`\n등록: `!account manage add KIWOOM live NASDAQ:AAPL 수량 손절 목표`\n수정: `!account manage update KIWOOM live NASDAQ:AAPL 손절 목표`\n해제: `!account manage remove KIWOOM live NASDAQ:AAPL`\n증권사 KIWOOM/KIS, 환경 live/mock, 국내 KRX:6자리코드. 목표가에 지정 잔량 전량 청산. 등록은 매수가 아닙니다.");
+      await message.reply("매수만 쉬기: `!account buy pause` / 재개: `!account buy resume` / 상태: `!account buy status`\n기존 보유 보호·매도는 전체 자동매매 ON인 동안 계속됩니다. 이미 접수된 주문은 자동 취소하지 않습니다.");
       await message.reply(["🧾 **계좌 주문 실행기 명령어**", "`!account status`", "`!account orders`", "`!account protection` · 증권사 보호주문 상태 (주문 없음)", "`!account performance` · 전략별 성과·총자산·후보 비교 자료", "`!account reconcile` · 증권사 증빙 대조 (주문 없음)", "`!account import` · 로컬 명세서 체결·입출금 증빙 반영 (주문 없음)", "`!account auto on` / `!account auto off` / `!account auto status`", "수동 BUY 승인: `사줘`·`둘다` / `키움만` / `한투만` / `안 사`"].join("\n"));
+    } else if (["BUY_PAUSE", "BUY_RESUME", "BUY_STATUS"].includes(command)) {
+      if (manualExits) { await message.reply("수동 진입 모드에서는 매수·추매가 항상 비활성입니다. buy resume으로 자동진입을 켜지 않습니다."); return true; }
+      if (readOnly && command !== "BUY_STATUS") { await message.reply("읽기 전용에서는 매수 모드를 변경하지 않습니다."); return true; }
+      if (command !== "BUY_STATUS") receipts.setBuysPaused(command === "BUY_PAUSE");
+      await message.reply(`매수·추매 ${receipts.buysPaused() ? "일시정지" : "허용"} · ${receipts.autoTrading() ? "기존 보유 보호·매도 계속" : "전체 자동매매 OFF 유지 · 자동 매도도 중지 상태"}\n이미 증권사에 접수된 주문은 자동 취소하지 않습니다. 재개해도 만료·무효 신호나 손실 중단을 해제하지 않습니다.`);
     } else if (command === "PROTECTION") {
       const report = [];
       for (const broker of brokers) await brokerWork(broker, async () => { report.push(await protectionReport(broker)); }, "protection-report");
@@ -2563,14 +2920,14 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
     } else if (command === "STATUS") {
       const reasons = healthReasons(runtimeHealth());
       await message.reply([`🧭 **${accountLabel} 주문 실행기 상태**`, `증권사: ${accountSummary()}`, `신뢰 채널: ${sourceChannelIds.size}개`, accountPolicyDescription(brokers, readOnly, receipts.autoTrading()),
-        `이 실행기 상태: ${reasons.length ? reasons.join(", ") : "정상"}`, "전체 서버 경고와 이 계좌 상태는 별개입니다."].join("\n"));
+        `매수·추매: ${manualExits ? "수동 진입 모드 · 비활성" : receipts.buysPaused() ? "일시정지" : "허용"}`, `이 실행기 상태: ${reasons.length ? reasons.join(", ") : "정상"}`, "전체 서버 경고와 이 계좌 상태는 별개입니다."].join("\n"));
     } else if (["AUTO_ON", "AUTO_OFF", "AUTO_STATUS"].includes(command)) {
       if (readOnly) {
         await message.reply("🔒 **읽기 전용 계좌 점검 모드**\n자동매매 설정을 바꾸지 않으며 주문 없는 종단간 테스트만 처리합니다.");
         return true;
       }
       if (command !== "AUTO_STATUS") receipts.setAutoTrading(command === "AUTO_ON");
-      await message.reply(`🤖 **${accountLabel} 자동매매 ${receipts.autoTrading() ? "ON" : "OFF"}**\n${accountPolicyDescription(brokers, readOnly, receipts.autoTrading())}`);
+      await message.reply(`🤖 **${accountLabel} 자동매매 ${receipts.autoTrading() ? "ON" : "OFF"}**\n매수·추매 ${manualExits ? "수동 진입 모드 · 비활성" : receipts.buysPaused() ? "일시정지" : "허용"}\n${accountPolicyDescription(brokers, readOnly, receipts.autoTrading())}`);
     } else {
       const orders = brokers.flatMap((broker) => broker.tracker.list().slice(0, 5).map((order) => `${broker.label} · ${order.name || order.symbol} (${order.symbol}) · ${order.side} · ${order.status}`)).slice(0, 10);
       await message.reply(["📋 **계좌별 최근 주문**", ...(orders.length ? orders : ["저장된 주문 없음"])].join("\n"));
@@ -2579,9 +2936,14 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
   }
 
   function runtimeHealth() {
-    return { updatedAt: Date.now(), discordReady: client.isReady?.() === true, initialized, workerAt,
+    const now = Date.now();
+    const orders = brokers.flatMap(broker => broker.tracker.list().map(order => ({ order, historyOnly: historicalMockReview(order, broker, now) })));
+    return { updatedAt: now, discordReady: client.isReady?.() === true, initialized, workerAt,
+      executionMode,
+      buysPaused: receipts.buysPaused(),
       brokerQueriesHealthy: stopMonitorOutages.size === 0,
-      uncertainOrders: brokers.some(broker => broker.tracker.list().some(order => order.status === "UNKNOWN" || order.reconciliationRequired === true))
+      historicalReviewCount: orders.filter(row => row.historyOnly).length,
+      uncertainOrders: orders.some(({ order, historyOnly }) => order.status === "UNKNOWN" || (order.reconciliationRequired === true && !historyOnly))
         || [...Object.values(receipts.state.protection || {}), ...Object.values(receipts.state.profitTargets || {})]
           .some((intent: any) => intent.status === "UNKNOWN" || (intent.status === "SUBMITTING" && Date.now() - Date.parse(intent.createdAt) > 60_000))
         || Object.entries(receipts.state.attempts).some(([key, attempt]: [string, any]) => attempt.status === "UNKNOWN" || (attempt.status === "SUBMITTING" && !submitting.has(key))) };
@@ -2594,7 +2956,23 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
       } catch (error) { console.error("실행기 상태 기록 실패:", error.message); }
     };
     publishHealth();
-    setInterval(publishHealth, 15_000).unref();
+    const healthTimer = setInterval(publishHealth, 15_000);
+    healthTimer.unref();
+    let shuttingDown = false;
+    const shutdown = (signal) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      clearInterval(healthTimer);
+      try {
+        writeAccountHealth(receipts.file, { ...runtimeHealth(), stoppedByOperator: true });
+      } catch { /* Shutdown marker is best-effort; stale heartbeat remains fail-closed. */ }
+      try { client.destroy(); } catch {}
+      console.log(`\n⏹ ${accountLabel} 주문 실행기 정상 종료 (${signal})`);
+      process.exit(0);
+    };
+    if (require.main === module) {
+      for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.once(signal, () => shutdown(signal));
+    }
     client.on("messageCreate", (message) => {
       void (async () => {
         if (await processOwnerCommand(message)) return;
@@ -2608,12 +2986,12 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
         `Discord: ${client.user.tag}`,
         `계좌: ${accountSummary()} · 실계좌 기능 지원`,
         `수신: 매매신호 채널 ${sourceChannelIds.size}개`,
-        `처리: ${readOnly ? "읽기 전용 · 주문 없는 테스트만" : `공통 신호 → ${entryAllocation ? "소유자별 단일 계좌 배정(모의)" : "계좌별 수량 계산"} → ${receipts.autoTrading() ? "자동 주문" : "BUY 승인"}`}`,
+        `처리: ${readOnly ? "읽기 전용 · 주문 없는 테스트만" : manualExits ? `수동 진입 · 지정 보유 청산 · 자동매수/추매 없음 · 서버 감시 ${receipts.autoTrading() ? "ON" : "OFF"}` : `공통 신호 → ${entryAllocation ? "소유자별 단일 계좌 배정(모의)" : "계좌별 수량 계산"} → ${receipts.autoTrading() ? "자동 주문" : "BUY 승인"}`}`,
       ].join("\n"));
       await send(channels.system, { text: formatBrokerStartup(
         `${accountLabel} 주문 실행기`,
         client.user.tag,
-        `${accountSummary()} · 신뢰 채널 ${sourceChannelIds.size}개 · ${readOnly ? "읽기 전용" : `자동매매 ${receipts.autoTrading() ? "ON" : "OFF"}`}${entryAllocation ? " · 모의 단일 계좌 배정" : ""}`,
+        `${accountSummary()} · 신뢰 채널 ${sourceChannelIds.size}개 · ${readOnly ? "읽기 전용" : `자동매매 ${receipts.autoTrading() ? "ON" : "OFF"}`}${receipts.buysPaused() ? " · 매수·추매 일시정지" : ""}${entryAllocation ? " · 모의 단일 계좌 배정" : ""}`,
         accountPolicyDescription(brokers, readOnly, receipts.autoTrading()),
       ) }).catch(error => reportError("시작 알림 전송 실패", error));
       if (!readOnly) for (const broker of brokers) void brokerWork(broker, async () => {
@@ -2668,7 +3046,7 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
     });
     await client.login(process.env.ACCOUNT_DISCORD_TOKEN || process.env.KIS_DISCORD_TOKEN || process.env.DISCORD_TOKEN_DRUCKENMILLER);
   }
-  return { listen, execute, executeOrDefer, retryDeferred, retryInbox, processMessage, processApproval, processOwnerCommand, reconcileOrders, checkManagedStops, runtimeHealth, refreshLifecycleCards, requestPortfolioSync, requestEquitySync, reportEquityStatus, reportDataStatus };
+  return { listen, execute, executeOrDefer, retryDeferred, retryInbox, processMessage, processApproval, processOwnerCommand, reconcileOrders, checkManagedStops, checkInvalidations, runtimeHealth, refreshLifecycleCards, requestPortfolioSync, requestEquitySync, reportEquityStatus, reportDataStatus };
 }
 
 if (require.main === module) start().catch(require("../../scripts/network-failure.cjs").fatal);

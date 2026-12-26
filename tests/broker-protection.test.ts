@@ -127,6 +127,17 @@ function fixture(environment = "mock") {
   wrong.state.rows[0].status = "CANCELLED"; wrong.state.rows[0].remainingQuantity = 0; wrong.state.rows[0].rawStatus = "취소접수";
   await assert.rejects(releaseProtection(wrong.broker, wrong.receipts, payload, () => true), /종료 증빙/);
   assert.equal(wrong.state.cancels, 0);
+  const expired = fixture(); await ensureProtection(expired.broker, expired.receipts, payload, () => true);
+  const expiredOrder = currentProtection(expired.broker, expired.receipts, payload);
+  Object.assign(expired.state.rows[0], { status: undefined, rawStatus: "무효주문", remainingQuantity: 0 });
+  const refresh = require("../src/executor/broker-protection").refreshProtection;
+  assert.equal((await refresh(expired.broker, expiredOrder)).status, "EXPIRED");
+  assert.equal(expired.state.cancels, 0, "confirmed invalid order needs no cancellation");
+  expired.state.rows[0].remainingQuantity = 1;
+  await assert.rejects(refresh(expired.broker, expiredOrder), /종료 증빙/);
+  expired.state.rows[0].remainingQuantity = 0; expired.state.rows[0].filledQuantity = 1; expired.state.rows[0].fillPrice = 100;
+  await assert.rejects(refresh(expired.broker, expiredOrder), /종료 증빙/);
+  assert.equal((await refresh(expired.broker, { ...expiredOrder, status: "CLOSED" })).status, "CLOSED");
   wrong.state.rows[0].remainingQuantity = null;
   await assert.rejects(releaseProtection(wrong.broker, wrong.receipts, payload, () => true), /수량/);
   const low = fixture(); low.state.free = 4;
@@ -159,7 +170,7 @@ function fixture(environment = "mock") {
   assert.equal((await client.getUsOrderExecutions())[0].remainingQuantity, null); // Missing is not zero/cancelled.
   const localTime = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   const parts = Object.fromEntries(localTime.formatToParts(new Date()).map(p => [p.type, p.value]));
-  const validBook = { dt: `${parts.year}${parts.month}${parts.day}`, bid_tm: `${parts.hour}:${parts.minute}`, buy_1bid: "99.9", sel_1bid: "100", cur_prc: "100" };
+  const validBook = { stk_cd: "TEST", stex_tp: "ND", dt: `${parts.year}${parts.month}${parts.day}`, bid_tm: `${parts.hour}:${parts.minute}`, buy_1bid: "99.9", sel_1bid: "100", cur_prc: "100" };
   client.post = async (_url, options) => { assert.equal(options.apiId, "usa20101"); return validBook; };
   const book = await client.getUsOrderBook({ exchange: "ND", symbol: "TEST", timeZone: "America/New_York" });
   assert.equal(book.ask, 100); assert.equal(book.bid, 99.9);

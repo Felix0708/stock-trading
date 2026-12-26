@@ -7,6 +7,8 @@ const {
   messagesForDate,
   previousDate,
   zonedDate,
+  connectSavedClient,
+  reportTelegramCollectionError,
 } = require("../src/research/telegram-collector");
 
 const dialogs = [
@@ -36,3 +38,36 @@ assert.match(markdown, /오늘 링크 https:\/\/example\.com/);
 assert.doesNotMatch(markdown, /Telegram 원본 이미지/);
 assert.match(markdown, /뉴스·시황 채널/);
 console.log("telegram-collector tests OK");
+
+(async () => {
+  const fs = require("node:fs"), path = require("node:path");
+  const directory = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "telegram-auth-test-"));
+  const file = path.join(directory, "session");
+  const originalError = console.error;
+  let connections = 0, destroyed = 0, logs = 0;
+  let failure: any = Object.assign(new Error("AUTH_KEY_UNREGISTERED"), { code: 401 });
+  const makeClient = () => ({ connect: async () => { connections++; },
+    invoke: async () => { if (failure) throw failure; }, destroy: async () => { destroyed++; } });
+  try {
+    fs.writeFileSync(file, "revoked-fake-session");
+    console.error = () => { logs++; };
+    for (let i = 0; i < 3; i++) {
+      await connectSavedClient(file, makeClient).then(() => assert.fail("revoked session accepted"), error => {
+        assert.equal(error.telegramAuthRequired, true); reportTelegramCollectionError(error);
+      });
+    }
+    assert.equal(connections, 1); assert.equal(destroyed, 1); assert.equal(logs, 1);
+    // Re-login can reuse the same auth key; a newly saved file must resume too.
+    fs.writeFileSync(file, "revoked-fake-session"); fs.utimesSync(file, new Date(), new Date(Date.now() + 1000)); failure = null;
+    const resumed = await connectSavedClient(file, makeClient);
+    assert.equal(connections, 2); await resumed.destroy();
+    failure = Object.assign(new Error("connection reset"), { code: "ECONNRESET" });
+    for (let i = 0; i < 2; i++) await assert.rejects(connectSavedClient(file, makeClient), error => error === failure);
+    assert.equal(connections, 4, "network failure must retry, not become an authentication latch");
+    assert.equal(destroyed, 4);
+  } finally {
+    console.error = originalError;
+    fs.unlinkSync(file); fs.rmdirSync(directory);
+  }
+  console.log("telegram auth tests OK: one revoked-session attempt/log, resume on replacement, transport retry and cleanup");
+})().catch(error => { console.error(error); process.exitCode = 1; });

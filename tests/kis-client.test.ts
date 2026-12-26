@@ -38,6 +38,55 @@ async function fakeFetch(url, options) {
 }
 
 (async () => {
+  const dailyClient = new KisClient({ appKey: "fake", appSecret: "fake", accountNo: "12345678", fetchImpl: fakeFetch });
+  let dailyRow = { xymd: "20261015", open: "100", high: "103", low: "98", clos: "99" };
+  let dailySymbol = "DNASAAPL";
+  let dailyRows = [dailyRow];
+  let dailyReads = 0;
+  dailyClient.request = async (url, options) => {
+    dailyReads++;
+    assert.equal(url, "/uapi/overseas-price/v1/quotations/dailyprice");
+    assert.equal(options.trId, "HHDFS76240000");
+    assert.deepEqual(options.params, { AUTH: "", EXCD: "NAS", SYMB: "AAPL", GUBN: "0", BYMD: "20261015", MODP: "0" });
+    return { output1: { rsym: dailySymbol }, output2: dailyRows };
+  };
+  const dailyRequest = { exchange: "ND", symbol: "AAPL", date: "20261015" };
+  const daily = await dailyClient.getUsDailyClose(dailyRequest);
+  assert.equal(daily.close, 99);
+  assert.equal(daily.date, "20261015");
+  assert.equal(daily.adjusted, false);
+  assert.equal(daily.confirmed, undefined, "The API adapter must not label an unfinished daily candle confirmed");
+  for (const date of ["20260230", "20261301", "2026-10-15", "", "bad"]) await assert.rejects(dailyClient.getUsDailyClose({ ...dailyRequest, date }), /날짜/);
+  await assert.rejects(dailyClient.getUsDailyClose({ ...dailyRequest, symbol: "AAPL&SYMB=OTHER" }), /종목/);
+  assert.equal(dailyReads, 1, "Invalid requests must not call the broker");
+  dailySymbol = "DNYSAAPL";
+  await assert.rejects(dailyClient.getUsDailyClose(dailyRequest), /불일치/);
+  dailySymbol = "DNASAAPL";
+  dailyRows = [{ ...dailyRow, xymd: "20261014" }];
+  await assert.rejects(dailyClient.getUsDailyClose(dailyRequest), /종가 미확인/);
+  dailyRows = [dailyRow, dailyRow];
+  await assert.rejects(dailyClient.getUsDailyClose(dailyRequest), /종가 미확인/);
+  for (const clos of ["", "0", "NaN", "104", "97"]) {
+    dailyRows = [{ ...dailyRow, clos }];
+    await assert.rejects(dailyClient.getUsDailyClose(dailyRequest), /가격 범위/);
+  }
+  let krRows = [{ stck_bsop_date: "20261015", stck_oprc: "100", stck_hgpr: "110", stck_lwpr: "90", stck_clpr: "95" }];
+  let krReads = 0;
+  dailyClient.request = async (url, options) => {
+    krReads++;
+    assert.equal(url, "/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice");
+    assert.equal(options.trId, "FHKST03010100");
+    assert.deepEqual(options.params, { FID_COND_MRKT_DIV_CODE: "J", FID_INPUT_ISCD: "005930", FID_INPUT_DATE_1: "20261015", FID_INPUT_DATE_2: "20261015", FID_PERIOD_DIV_CODE: "D", FID_ORG_ADJ_PRC: "1" });
+    return { output2: krRows };
+  };
+  const krRequest = { exchange: "KRX", symbol: "005930", date: "20261015" };
+  assert.equal((await dailyClient.getDomesticDailyClose(krRequest)).close, 95);
+  for (const invalid of [{ date: "20260230" }, { symbol: "AAPL" }, { exchange: "NASDAQ" }]) await assert.rejects(dailyClient.getDomesticDailyClose({ ...krRequest, ...invalid }));
+  assert.equal(krReads, 1);
+  krRows = [];
+  await assert.rejects(dailyClient.getDomesticDailyClose(krRequest), /종가 미확인/);
+  krRows = [{ stck_bsop_date: "20261015", stck_oprc: "100", stck_hgpr: "110", stck_lwpr: "90", stck_clpr: "120" }];
+  await assert.rejects(dailyClient.getDomesticDailyClose(krRequest), /가격 범위/);
   const executionCalls = [];
   const executionClient = new KisClient({ appKey: "a", appSecret: "b", accountNo: "12345678", requestIntervalMs: 0,
     fetchImpl: async (url, options) => {
@@ -78,6 +127,19 @@ async function fakeFetch(url, options) {
   assert.deepEqual(await datedClient.getUsOpenOrders({ exchange: "NY" }), []);
   assert.equal(readCalls[1].trId, "VTTS3018R");
   assert.equal(readCalls[1].query.get("OVRS_EXCG_CD"), "NYSE");
+  for (const environment of ["mock", "live"]) {
+    const historyClient = new KisClient({ appKey: "history", appSecret: "fake", accountNo: "12345678", environment, fetchImpl: fakeFetch });
+    historyClient.getUsHistoryPages = async (_path, _trId, params) => {
+      assert.equal(params.OVRS_EXCG_CD, environment === "mock" ? "" : "NYSE");
+      assert.equal(params.PDNO, environment === "mock" ? "" : "TEST");
+      return [{ odno: "unrelated", pdno: "OTHER" },
+        { odno: "7", pdno: "TEST", sll_buy_dvsn_cd: "02", ord_dt: "20260901", ft_ord_qty: "3", ft_ccld_qty: "3", nccs_qty: "0", ft_ccld_unpr3: "100" }];
+    };
+    const history = await historyClient.getUsHistoricalExecutions({ date: "20260901", symbol: "TEST", exchange: "NY" });
+    assert.equal(history.length, 1, "unrelated mock rows do not break target order reconciliation");
+    assert.equal(history[0].filledQuantity, 3);
+    await assert.rejects(historyClient.getUsHistoricalExecutions({ date: "20260901", exchange: "INVALID" }), /거래소/);
+  }
   datedClient.getUsHistoryPages = async () => [{ odno: "7", pdno: "TEST", ord_qty: "3", tot_ccld_qty: "0" }];
   await assert.rejects(datedClient.getUsOrderExecutions({ symbol: "TEST" }), /수량 증빙/);
   await assert.rejects(datedClient.getUsHistoricalExecutions({ date: "20260901", symbol: "TEST" }), /수량 증빙/);
@@ -123,13 +185,15 @@ async function fakeFetch(url, options) {
   assert.equal(maxActiveRequests, 1);
   assert.deepEqual(await client.getUsCash({ exchange: "ND", symbol: "AAPL", price: 250 }), { usd: 100000, usdExchangeRate: 1380.3 });
   assert.equal(await client.getUsdExchangeRate(), 1250.5);
+  assert.deepEqual(await client.getUsOrderableCash({ exchange: "ND", symbol: "AAPL", price: 250 }), { cash: 100000, quantity: 400 });
+  await assert.rejects(client.getUsOrderableCash({ exchange: "ND", symbol: "AAPL", price: 0 }), /가격/);
   assert.deepEqual(await client.getUsQuote({ exchange: "NY", symbol: "SE" }), {
     exchange: "NY", symbol: "SE", currentPrice: 120.9678, previousClose: 123.18,
   });
   assert.equal((await client.placeUsLimitOrder({ side: "SELL", exchange: "ND", symbol: "AAPL", quantity: 1, price: 250 })).orderNo, "5678");
   assert(calls.every((call) => call.url.startsWith(MOCK_BASE_URL)));
   assert.deepEqual(calls.filter((call) => !call.url.endsWith("tokenP")).map((call) => call.options.headers.tr_id), [
-    "VTTC8434R", "VTTC8908R", "VTTC0012U", "VTTS3012R", "VTTS3012R", "VTTS3012R", "VTTS3012R", "VTTS3012R", "VTTS3007R", "VTRP6504R", "HHDFS00000300", "VTTT1001U",
+    "VTTC8434R", "VTTC8908R", "VTTC0012U", "VTTS3012R", "VTTS3012R", "VTTS3012R", "VTTS3012R", "VTTS3012R", "VTTS3007R", "VTRP6504R", "VTTS3007R", "HHDFS00000300", "VTTT1001U",
   ]);
   const sessionBodies = [];
   const sessionClient = new KisClient({

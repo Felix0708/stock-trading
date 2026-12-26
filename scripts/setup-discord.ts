@@ -9,12 +9,8 @@ const {
 } = require("discord.js");
 const { SIGNAL_CHANNELS, SIGNAL_MARKETS, marketChannelName } = require("../src/signals/signal-market");
 
-const STRUCTURE = [
-  ["🌐 투자위원회", ["라운지", "시장-브리핑", "종목-토론"]],
-  ...SIGNAL_MARKETS.map(m => [m.category, SIGNAL_CHANNELS.map(n => marketChannelName(m, n))]),
-  ["📚 투자기록", ["관심종목", "알람설정", "어닝-캘린더", "매매일지", "전략-연구", "주요인사-포트폴리오", "기관-포트폴리오", "내-포트폴리오"]],
-  ["🤖 주문관리", ["주문승인", "체결로그", "시스템상태", ...SIGNAL_MARKETS.map(m => m.transport)]],
-];
+const WEBHOOK_ENABLED = process.env.WEBHOOK_ENABLED === "true";
+const STRUCTURE = require("../src/discord/channel-layout").discordStructure(WEBHOOK_ENABLED);
 
 const CATEGORY_RENAMES = new Map([
   ["💬 투자위원회", "🌐 투자위원회"],
@@ -38,11 +34,16 @@ client.once(Events.ClientReady, async () => {
     if (!member.permissions.has(PermissionsBitField.Flags.ManageChannels)) {
       throw new Error(`'${guild.name}' 서버에서 드러켄밀러 봇에 '채널 관리' 권한이 없습니다.`);
     }
+    if (process.argv.includes("--delete-analysis")) {
+      await removeAnalysisChannels(guild,process.argv.includes("--apply"));
+      return;
+    }
     if (process.argv.includes("--us-only") || process.argv.includes("--markets")) {
+      if (!WEBHOOK_ENABLED) throw Error("웹훅 비활성: 사용하지 않는 시장 신호 채널을 생성하지 않습니다.");
       await migrateMarketChannels(guild, process.argv.includes("--apply"), process.argv.includes("--us-only") ? SIGNAL_MARKETS.slice(0, 1) : SIGNAL_MARKETS);
       return;
     }
-    if (["🇺🇸 미국주식", "🤖 주문관리", "📚 투자기록"].every(name => guild.channels.cache.some(c => c.name === name))) await migrateMarketChannels(guild, true);
+    if (WEBHOOK_ENABLED && ["🇺🇸 미국주식", "🤖 주문관리", "📚 투자기록"].every(name => guild.channels.cache.some(c => c.name === name))) await migrateMarketChannels(guild, true);
 
     for (const [oldName, newName] of CATEGORY_RENAMES) {
       const oldCategory = guild.channels.cache.find(
@@ -53,11 +54,6 @@ client.once(Events.ClientReady, async () => {
       );
       if (oldCategory && !newCategory) await oldCategory.setName(newName);
     }
-
-    const oldSignalChannel = guild.channels.cache.find(
-      (channel) => channel.type === ChannelType.GuildText && channel.name === "매매신호",
-    );
-    if (oldSignalChannel) await oldSignalChannel.setName("매매신호-이전기록");
 
     for (const [categoryName, channelNames] of STRUCTURE) {
       let category = guild.channels.cache.find(
@@ -72,7 +68,7 @@ client.once(Events.ClientReady, async () => {
 
       for (const channelName of channelNames) {
         let channel = guild.channels.cache.find(
-          (candidate) => candidate.type === ChannelType.GuildText && candidate.name === channelName && candidate.parentId === category.id,
+          (candidate) => candidate.type === ChannelType.GuildText && candidate.name === channelName,
         );
         if (!channel) {
           channel = await guild.channels.create({
@@ -82,7 +78,7 @@ client.once(Events.ClientReady, async () => {
           });
           console.log(`  생성: #${channelName}`);
         } else {
-          if (channel.parentId !== category.id) await channel.setParent(category.id);
+          if (channel.parentId !== category.id) await channel.setParent(category.id, { lockPermissions: false });
           console.log(`  존재: #${channelName}`);
         }
       }
@@ -165,8 +161,8 @@ async function migrateMarketChannels(guild, apply, markets = SIGNAL_MARKETS) {
       await guild.channels.setPositions(names.map((name, position) => ({ channel: find(name, category.id).id, position })));
       await guild.channels.fetch();
       const children = [...guild.channels.cache.values()].filter((c: any) => c.parentId === category.id).sort((a: any, b: any) => a.position - b.position).map((c: any) => c.name);
-      if (JSON.stringify(children) !== JSON.stringify(names)) throw new Error(`${market.category} 10개 채널/순서 검증 실패`);
-      console.log(`검증 완료: ${market.category} 10개 채널`);
+      if (JSON.stringify(children) !== JSON.stringify(names)) throw new Error(`${market.category} ${names.length}개 채널/순서 검증 실패`);
+      console.log(`검증 완료: ${market.category} ${names.length}개 채널`);
     }
   }
   if (apply) for (const original of preserved) {
@@ -178,6 +174,35 @@ async function migrateMarketChannels(guild, apply, markets = SIGNAL_MARKETS) {
     if (apply) { await obsolete.delete("사용자 요청: 미국 전체신호 제거, 매매신호 보존"); await guild.channels.fetch(); if (find("미국-전체신호")) throw new Error("삭제 검증 실패"); }
   }
   console.log(apply ? "완료: 기존 주문 전달 ID·권한 보존, 일본 신호 전달 채널 구성 (증권사 주문과 별개)" : "읽기 전용 확인 완료 · --apply로 적용");
+}
+
+async function removeAnalysisChannels(guild,apply) {
+  await guild.channels.fetch();
+  const all=[...guild.channels.cache.values()] as any[];
+  const targets=[];
+  // Preflight every market before deleting anything; never match a transport by a partial name.
+  for(const market of SIGNAL_MARKETS) {
+    const categories=all.filter(c=>c.type===ChannelType.GuildCategory&&c.name===market.category);
+    if(categories.length!==1) throw Error("시장 카테고리 식별 실패: "+market.category);
+    for(const suffix of ["오늘의시그널","sepa분석","4h리포트"]) {
+      const matches=all.filter(c=>c.name===marketChannelName(market,suffix));
+      if(matches.length>1||matches.some(c=>c.parentId!==categories[0].id||c.type!==ChannelType.GuildText)) throw Error("삭제 대상 중복 또는 위치 불일치");
+      targets.push(...matches);
+    }
+  }
+  const preserved=all.filter(c=>SIGNAL_MARKETS.some(m=>m.transport===c.name));
+  if(SIGNAL_MARKETS.some(m=>preserved.filter(c=>c.name===m.transport&&c.type===ChannelType.GuildText).length!==1)) throw Error("주문 전달 채널 확인 실패");
+  const fingerprint=c=>JSON.stringify({id:c.id,parent:c.parentId,permissions:c.permissionOverwrites.cache.map(p=>[p.id,p.type,String(p.allow.bitfield),String(p.deny.bitfield)]).sort()});
+  const before=preserved.map(fingerprint);
+  for(const target of targets) {
+    console.log(`${apply?"삭제":"삭제 예정"}: ${target.name} (채널 메시지 복구 불가)`);
+    if(apply) await target.delete("사용자 요청: 분석 리포트 제거, 신호 수신·매매 유지");
+  }
+  if(apply) {
+    await guild.channels.fetch();
+    if(targets.some(c=>guild.channels.cache.has(c.id))||preserved.some((c,i)=>fingerprint(guild.channels.cache.get(c.id))!==before[i])) throw Error("삭제 또는 주문 전달 채널 보존 검증 실패");
+  }
+  console.log(`${apply?"삭제·보존 검증":"읽기 전용 확인"} 완료: 분석 채널 ${targets.length}개 / 주문 전달 채널 ${preserved.length}개 보존`);
 }
 
 function selectGuild() {

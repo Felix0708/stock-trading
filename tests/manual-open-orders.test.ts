@@ -36,6 +36,31 @@ const makeClient = (h = history(), o = open()) => ({ getUsHistoricalExecutions: 
   for (const terminal of [{ filledQuantity: 10, rawStatus: "체결" }, { filledQuantity: 4, rawStatus: "취소완료" }]) {
     assert.equal((await manualOrderSnapshot(makeClient([{ ...history()[0], ...terminal, remainingQuantity: 0 }], []), confirmed)).pending.length, 0);
   }
+  for (const terminal of [{ filledQuantity: 0, rawStatus: "무효주문" }, { filledQuantity: 4, rawStatus: "부분체결" }]) {
+    const row = { ...history()[0], ...terminal, remainingQuantity: 0 };
+    const queries = [];
+    const client = { getUsHistoricalExecutions: async () => [row], getUsOpenOrders: async (query) => { queries.push(query); return []; } };
+    const ended = await manualOrderSnapshot(client, confirmed);
+    assert.equal(ended.pending.length, 0, "zero remaining is not an outstanding cash reservation");
+    assert.equal(cashAfterReservations(1000, 1000, ended.pending, [], 0), 1000);
+    assert.equal(queries[0].date, confirmed[0].date, "cross-check the original order date, not just today");
+    assert.equal(queries[0].symbol, "TEST");
+    assert.equal(row.filledQuantity, terminal.filledQuantity, "never invent fills or change broker history");
+    assert.equal((await manualOrderSnapshot({ getUsHistoricalExecutions: async () => [row],
+      getUsOpenOrders: async query => query?.date ? [{ ...open()[0], remainingQuantity: 0 }] : [] }, confirmed)).pending.length, 0);
+    await assert.rejects(manualOrderSnapshot(makeClient([row], open()), confirmed), /종료.*미체결/);
+    await assert.rejects(manualOrderSnapshot({ getUsHistoricalExecutions: async () => [row],
+      getUsOpenOrders: async query => query?.date ? [] : open() }, confirmed), /목록 밖/, "current open conflict still blocks");
+    await assert.rejects(manualOrderSnapshot(makeClient([row], [{ ...open()[0], remainingQuantity: null }]), confirmed), /종료.*미체결/);
+    await assert.rejects(manualOrderSnapshot(makeClient([row], [open()[0], open()[0]]), confirmed), /종료.*미체결/);
+    await assert.rejects(manualOrderSnapshot({ getUsHistoricalExecutions: async () => [row],
+      getUsOpenOrders: async () => { throw Error("query unavailable"); } }, confirmed), /query unavailable/);
+    await assert.rejects(manualOrderSnapshot(makeClient([row], null), confirmed), /형식/);
+  }
+  for (const terminal of [{ filledQuantity: 0, rawStatus: "부분체결" }, { filledQuantity: 4, rawStatus: "취소요청" },
+    { filledQuantity: 0, rawStatus: "무효주문 대기" }, { filledQuantity: 4, rawStatus: "알 수 없음" }]) {
+    await assert.rejects(manualOrderSnapshot(makeClient([{ ...history()[0], ...terminal, remainingQuantity: 0 }], []), confirmed), /종료 증빙/);
+  }
   assert.equal(cashAfterReservations(800, 1000, snapshot.pending, [], 0), 800, "no double subtraction from buying power");
   assert.equal(cashAfterReservations(1000, 1000, snapshot.pending, [], .01), 798, "D4 cash cap includes cost buffer");
   assert.equal(cashAfterReservations(10, 100, snapshot.pending, [], 0), 0);

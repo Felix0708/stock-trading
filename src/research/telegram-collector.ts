@@ -3,11 +3,13 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const readline = require("node:readline/promises");
-const { TelegramClient } = require("teleproto");
+const { TelegramClient, Api } = require("teleproto");
 const { StringSession } = require("teleproto/sessions");
 
 const ROOT = path.resolve(__dirname, "../..");
 const SESSION_FILE = path.join(ROOT, ".telegram-session");
+let rejectedSession = null;
+let rejection = null;
 
 function zonedDate(value, timeZone) {
   const parts = Object.fromEntries(new Intl.DateTimeFormat("en", {
@@ -104,15 +106,34 @@ async function hiddenQuestion(input, prompt) {
   }
 }
 
-async function connectSavedClient() {
-  if (!fs.existsSync(SESSION_FILE)) throw new Error("먼저 npm run telegram:login을 실행하세요.");
-  const client = clientFromSession(fs.readFileSync(SESSION_FILE, "utf8").trim());
-  await client.connect();
-  if (!await client.checkAuthorization()) {
-    await client.disconnect();
-    throw new Error("텔레그램 로그인이 만료되었습니다. npm run telegram:login을 다시 실행하세요.");
+async function connectSavedClient(sessionFile = SESSION_FILE, makeClient = clientFromSession) {
+  if (!fs.existsSync(sessionFile)) throw new Error("먼저 npm run telegram:login을 실행하세요.");
+  const session = fs.readFileSync(sessionFile, "utf8").trim();
+  const modifiedAt = fs.statSync(sessionFile).mtimeMs;
+  if (session === rejectedSession?.value && modifiedAt === rejectedSession.modifiedAt) throw rejection;
+  const client = makeClient(session);
+  try {
+    await client.connect();
+    // checkAuthorization() swallows transport errors too; preserve the actual RPC result.
+    await client.invoke(new Api.updates.GetState());
+    rejectedSession = null;
+    rejection = null;
+    return client;
+  } catch (error) {
+    await client.destroy().catch(() => {});
+    if (error.code !== 401) throw error;
+    rejectedSession = { value: session, modifiedAt };
+    rejection = Object.assign(new Error("텔레그램 재로그인 필요 · npm run telegram:login 실행 후 새 세션이 저장되면 자동 재개합니다."), {
+      telegramAuthRequired: true, reported: false,
+    });
+    throw rejection;
   }
-  return client;
+}
+
+function reportTelegramCollectionError(error) {
+  if (error.telegramAuthRequired && error.reported) return;
+  console.error("Telegram 일일 수집 실패:", error.message);
+  if (error.telegramAuthRequired) error.reported = true;
 }
 
 async function login() {
@@ -213,6 +234,8 @@ if (require.main === module) main().catch((error) => {
 });
 
 module.exports = {
+  connectSavedClient,
+  reportTelegramCollectionError,
   chooseLatestChannel,
   collectTelegramDay,
   markdownForDay,

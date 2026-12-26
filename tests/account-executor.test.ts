@@ -51,6 +51,11 @@ assert.equal(accountCommand("자동매매 상태"), "AUTO_STATUS");
 assert.equal(accountCommand("!account auto on"), "AUTO_ON");
 assert.equal(accountCommand("!account auto off"), "AUTO_OFF");
 assert.equal(accountCommand("!account auto status"), "AUTO_STATUS");
+assert.equal(accountCommand("!account buy pause"), "BUY_PAUSE");
+assert.equal(accountCommand("!account buy resume"), "BUY_RESUME");
+assert.equal(accountCommand("!계좌 매수 상태"), "BUY_STATUS");
+assert.equal(accountCommand("매수 일시정지"), "BUY_PAUSE");
+assert.equal(accountCommand("매수 재개"), "BUY_RESUME");
 assert.equal(accountCommand("!계좌 자동매매 켜"), "AUTO_ON");
 assert.equal(accountCommand("!계좌 자동매매 꺼"), "AUTO_OFF");
 assert.equal(accountCommand("사용자A 자동매매 켜", "사용자A"), "AUTO_ON");
@@ -62,6 +67,22 @@ assert.equal(shouldConsumeMessage({ channelId: "channel-2", author: { id: "bot-1
 assert.equal(shouldConsumeMessage({ channelId: "channel-1", author: { id: "human", bot: false } }, trusted), false);
 
 const store = new SignalReceiptStore(null);
+// Pause survives restart, independently of the global switch and loss latch.
+const pauseFs = require("node:fs"), pausePath = require("node:path");
+const pauseDir = pauseFs.mkdtempSync(pausePath.join(require("node:os").tmpdir(), "account-buy-pause-"));
+const pauseFile = pausePath.join(pauseDir, "receipts.json");
+try {
+  const saved = new SignalReceiptStore(pauseFile, true);
+  assert.equal(saved.buysPaused(), false);
+  saved.state.selective = { dailyLossLatched: true };
+  saved.setBuysPaused(true);
+  const restored = new SignalReceiptStore(pauseFile, false);
+  assert.equal(restored.buysPaused(), true);
+  assert.equal(restored.autoTrading(), true);
+  restored.setBuysPaused(false);
+  assert.equal(new SignalReceiptStore(pauseFile).buysPaused(), false);
+  assert.equal(restored.state.selective.dailyLossLatched, true);
+} finally { pauseFs.unlinkSync(pauseFile); pauseFs.rmdirSync(pauseDir); }
 const historyRecord = { requestId: "history-check", policyHash: "baseline", payload: { ticker: "TEST", timeframe: "240" } };
 store.signal(historyRecord, "KIS", { status: "DEFER_REQUIRED", reason: "조회 대기" });
 store.signal(historyRecord, "KIS", { status: "DEFER_REQUIRED", reason: "조회 대기" });
@@ -153,6 +174,18 @@ assert.equal(invalidationExitReason(invalidation, 99, invalidation.expiresAt), "
 assert.equal(invalidationExitReason(invalidation, 99, 2_000), "");
 assert.equal(store.clearInvalidations(invalidationRecord), 1);
 assert.equal(store.listInvalidations().length, 0);
+const dailyInvalidation = {
+  requestId: "daily-invalidation", strategyId: "LA-1D-RTH-1.0",
+  payload: { exchange: "NYSE", ticker: "SE", timeframe: "D", bar_time: "2026-09-08T13:30:00Z" },
+  outcome: { signal: { signalCode: "ENTRY_INVALIDATED" } },
+};
+store.putInvalidation("KIWOOM", dailyInvalidation, 100, 1_000);
+store.putInvalidation("KIS", dailyInvalidation, 100, 1_000);
+const dailyConfirmed = { ...dailyInvalidation, outcome: { signal: { signalCode: "ENTRY_CONFIRMED" } } };
+assert.equal(store.clearInvalidations({ ...dailyConfirmed, payload: { ...dailyConfirmed.payload, bar_time: "2026-09-09T13:30:00Z" } }, "KIWOOM"), 0);
+assert.equal(store.clearInvalidations(dailyConfirmed, "KIWOOM"), 1);
+assert.equal(store.listInvalidations()[0].brokerId, "KIS", "confirmation only clears the receiving account and matching entry bar");
+assert.equal(store.clearInvalidations(dailyConfirmed, "KIS"), 1);
 
 const strongBuy = { payload: { action: "BUY", timeframe: "240", conviction: "A", daily_trend: "BULL", daily_ema_aligned: true, daily_above_200ma: true } };
 const mixedBuy = { payload: { ...strongBuy.payload, daily_trend: "MIXED", daily_ema_aligned: false } };

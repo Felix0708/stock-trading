@@ -50,6 +50,13 @@ for (const exchange of ["KRX", "NASDAQ"]) {
 assert.equal(preview.quantity, 110);
 assert.equal(preview.positionValue, 11000);
 assert.equal(preview.blocked, false);
+for (const sl of [null, 0, -1, 100, 101, NaN, Infinity]) {
+  const invalid = calculateWebhookPositionPreview({ ...record, payload: { ...record.payload, sl } }, {
+    equity: 100000, availableCash: 100000, openPositions: 0, maxOpenPositions: 5,
+  });
+  assert.equal(invalid.blocked, true); assert.equal(invalid.quantity, 0);
+  assert.equal(invalid.reasonCode, "INVALID_STOP");
+}
 const earlyPreview = calculateWebhookPositionPreview({
   ...record,
   payload: { ...record.payload, daily_trend: "MIXED", daily_ema_aligned: false, daily_above_200ma: true },

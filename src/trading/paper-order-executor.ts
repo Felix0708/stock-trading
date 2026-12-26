@@ -1,16 +1,16 @@
 "use strict";
 
-const fs = require("node:fs");
-const { setTimeout: delay } = require("node:timers/promises");
 const { refreshPaperOrder, trackPaperOrder } = require("./order-tracking");
 const { scopePositionPreview, managedPosition, normalizedSymbol, normalizedTimeframe, manualOnly } = require("./position-ownership");
 const { tradingDay } = require("./market-calendar");
 const { entryReferencePrice, executionGradeBlock } = require("../signals/nested-webhook");
+const SHARED_EXIT_POLICY = "2026-10-shared-stages";
+const { selectiveStrategy, DAILY } = require("./strategy-id");
 
 type SignalRecord = { payload: any; risk?: any; positionPreview?: any; outcome?: any; source?: string; requestId?: string; [key: string]: any };
-type ExecutorOptions = { enabled: boolean; environment: string; domesticClient: any; overseasClient: any; tracker: any; brokerLabel?: string; partialExit1Ratio?: number; partialExit2Ratio?: number; now?: Date; symbol?: string; lockFile?: string; client?: any; attempts?: number; delayMs?: number; [key: string]: any };
+type ExecutorOptions = { enabled: boolean; environment: string; domesticClient: any; overseasClient: any; tracker: any; brokerLabel?: string; partialExit1Ratio?: number; partialExit2Ratio?: number; now?: Date; [key: string]: any };
 type Session = "PRE" | "REGULAR" | "AFTER_CLOSE" | "AFTER_SINGLE" | "AFTER" | "CLOSED";
-type AccountSession = { environment?: string; id?: string; afterMarketExtended?: boolean };
+type AccountSession = { environment?: string; id?: string; afterMarketExtended?: boolean; overnightSellEnabled?: boolean; strategy?: { id: string } };
 
 function blocked(reason: string) {
   return { status: "BLOCKED", reason };
@@ -76,10 +76,6 @@ function usSessionClock(value = new Date()) {
   };
 }
 
-function isUsRegularSession(value = new Date()) {
-  return usSession(value) === "REGULAR";
-}
-
 function usSession(value = new Date()) {
   const { date, weekday, minutes } = usSessionClock(value);
   const day = tradingDay("US", date, weekday);
@@ -100,16 +96,25 @@ function isUsBuySession(value = new Date()) {
   return ["REGULAR", "AFTER"].includes(usSession(value));
 }
 
+function isUsOvernightSession(value = new Date(), brokerId = "KIWOOM") {
+  const { minutes } = usSessionClock(value);
+  // Kiwoom official daytime session: NY 20:00–03:45 (09:00–16:45 KST in DST).
+  // KIS daytime quotes/orders: KST 10:00 until NY 04:00, including DST.
+  if (minutes >= 240 && minutes < 1200) return false;
+  if (brokerId === "KIWOOM" && minutes >= 225 && minutes < 240) return false;
+  if (brokerId === "KIS" && domesticSessionClock(value).minutes < 600) return false;
+  if (!["KIWOOM", "KIS"].includes(brokerId)) return false;
+  const date = usSessionClock(minutes >= 1200 ? new Date(value.getTime() + 12 * 3600000) : value);
+  const day = tradingDay("US", date.date, date.weekday);
+  return day.known && !day.closed;
+}
+
 function isUsEntry(record: SignalRecord) {
   const exchange = String(record?.payload?.exchange || "").toUpperCase();
   return record?.payload?.paper_order_test !== true
     && record?.payload?.action === "BUY"
     && ["PAPER_ENTRY", "PAPER_ADD"].includes(record?.risk?.verdict)
     && Boolean(US_EXCHANGE[exchange]);
-}
-
-function shouldDeferUsEntry(record: SignalRecord, error: unknown) {
-  return isUsEntry(record) && isUsMarketClosedError(error);
 }
 
 function shouldDelayUsEntry(record: SignalRecord, value = new Date(), account: AccountSession = {}) {
@@ -139,6 +144,8 @@ function shouldDelayOrder(record: SignalRecord, value = new Date(), account: Acc
   const buy = record.payload.action === "BUY";
   if (Boolean(US_EXCHANGE[String(record.payload.exchange || "").toUpperCase()])) {
     const session = usSession(value);
+    if (!buy && account.environment === "live" && account.id === "KIWOOM" && account.overnightSellEnabled === true
+      && isUsOvernightSession(value, account.id)) return false;
     if (session === "REGULAR") return false;
     // Exchange hours are not account eligibility. Unspecified accounts fail closed outside regular hours.
     if (account.environment !== "live" || !["KIWOOM", "KIS"].includes(account.id || "")) return true;
@@ -160,7 +167,7 @@ function nextOrderCheck(record: SignalRecord, from = new Date(), afterSession = 
   if (!shouldDelayOrder(record, from, account) && sessionKey(from) !== afterSession) return from.getTime();
   // Offset at UTC noon is after the NY DST switch, before every possible next session.
   const clock = record.payload.exchange === "KRX" ? domesticSessionClock : usSessionClock;
-  const boundaries = record.payload.exchange === "KRX" ? [510, 540, 940, 960] : [240, 570, 780, 960];
+  const boundaries = record.payload.exchange === "KRX" ? [510, 540, 940, 960] : [0, 240, 570, 780, 960, 1200];
   const noon = Math.floor(from.getTime() / 86400_000) * 86400_000 + 12 * 3600_000;
   for (let day = -1; day <= 10; day++) {
     const seed = noon + day * 86400_000;
@@ -192,10 +199,12 @@ function partialExitRatio(record: SignalRecord, options: ExecutorOptions) {
 }
 
 function partialExitStage(record: SignalRecord) {
+  if (record.indicatorManaged) return null; // The owned plan accounts for cumulative stage fills, including cancelled partial fills.
   const code = record.outcome?.signal?.signalCode;
   const level = record.outcome?.signal?.tpLevel;
-  if (code === "EXIT_PARTIAL_1") return "TREND_TRIM1";
-  if (code === "EXIT_PARTIAL_2") return "TREND_TRIM2";
+  const shared = selectiveStrategy(record.strategyId) && record.partialExitPolicy === SHARED_EXIT_POLICY;
+  if (code === "EXIT_PARTIAL_1") return shared ? "TP1" : "TREND_TRIM1";
+  if (code === "EXIT_PARTIAL_2") return shared ? "TP2" : "TREND_TRIM2";
   if (code === "TAKE_PROFIT" && level === 1) return "TP1";
   if (code === "TAKE_PROFIT" && level === 2) return "TP2";
   return null;
@@ -240,10 +249,14 @@ async function submitPaperOrder(record: SignalRecord, options: ExecutorOptions) 
 
   const exchange = String(payload.exchange || "").toUpperCase();
   if (exchange !== "KRX" && !US_EXCHANGE[exchange]) return blocked(`지원하지 않는 거래소: ${exchange || "없음"}`);
+  let stopQuoteAt: number | undefined;
   const canSubmit = () => {
     if (exchange !== "KRX" && shouldDelayOrder(record, options.now || new Date(), options)) {
       // Thrown before HTTP, including after the broker's rate-limit/token queue: safe to defer, never UNKNOWN.
       throw new Error(`${options.environment === "mock" ? "모의계좌 정규장" : "실계좌 지원 세션"} 대기 · 장종료 · 주문 송신 안 함`);
+    }
+    if (stopQuoteAt !== undefined && Date.now() - stopQuoteAt >= 60000) {
+      throw Object.assign(new Error("손절 주문 호가 만료 · 재조회 필요"), { accountVerificationFailed: true });
     }
     return !options.canSubmit || options.canSubmit();
   };
@@ -277,7 +290,8 @@ async function submitPaperOrder(record: SignalRecord, options: ExecutorOptions) 
       const previewTradable = previewTradableQuantity(positionPreview, payload.ticker);
       const tradable = previewTradable ?? (await client.getDomesticBalance()).holdings.find((item: any) => normalizedSymbol(item.code) === normalizedSymbol(payload.ticker))?.tradableQuantity;
       const ownedTradable = Math.min(Number(tradable), Number(positionPreview.managedQuantity));
-      quantity = partialExit ? partialExitQuantity(ownedTradable, partialExitRatio(record, options)) : ownedTradable;
+      quantity = record.indicatorManaged ? require("../executor/indicator-management").indicatorOrderQuantity(record, options.tracker.list(), ownedTradable)
+        : partialExit ? partialExitQuantity(ownedTradable, partialExitRatio(record, options)) : ownedTradable;
     }
     if (!Number.isInteger(quantity) || quantity < 1) return blocked("주문 가능한 국내주식 수량 없음");
     const session = domesticSession(options.now || new Date());
@@ -302,7 +316,8 @@ async function submitPaperOrder(record: SignalRecord, options: ExecutorOptions) 
       const previewTradable = previewTradableQuantity(positionPreview, payload.ticker);
       const tradable = previewTradable ?? (await client.getUsBalance({ exchange: kiwoomExchange })).holdings.find((item: any) => normalizedSymbol(item.code) === normalizedSymbol(payload.ticker))?.tradableQuantity;
       const ownedTradable = Math.min(Number(tradable), Number(positionPreview.managedQuantity));
-      quantity = partialExit ? partialExitQuantity(ownedTradable, partialExitRatio(record, options)) : ownedTradable;
+      quantity = record.indicatorManaged ? require("../executor/indicator-management").indicatorOrderQuantity(record, options.tracker.list(), ownedTradable)
+        : partialExit ? partialExitQuantity(ownedTradable, partialExitRatio(record, options)) : ownedTradable;
     }
     if (!Number.isInteger(quantity) || quantity < 1) return blocked("주문 가능한 미국주식 수량 없음");
     limitPrice = payload.price;
@@ -310,16 +325,21 @@ async function submitPaperOrder(record: SignalRecord, options: ExecutorOptions) 
       const quote = await client.getUsQuote({ exchange: kiwoomExchange, symbol: payload.ticker });
       referencePrice = quote.currentPrice;
       limitPrice = protectedUsBuyLimit(Math.min(payload.price, entryReferencePrice(record)), referencePrice);
-      if (record.strategyId === "LA-4H-SELECTIVE-1.2") {
+      if (selectiveStrategy(record.strategyId)) {
         const { selectivePrice, selectiveSignalReason } = require("./selective-strategy");
         const book = await client.getUsOrderBook({ exchange: kiwoomExchange, symbol: payload.ticker, timeZone: record.strategyConfig?.quoteTimeZone });
         const fresh = selectivePrice(record, book);
-        if (fresh > payload.price) return blocked("최종 호가 상승 · 수량/위험 재계산 필요");
+        referencePrice = book.currentPrice;
+        const recheck = (reason: string) => {
+          if (record.strategyId === DAILY) throw Object.assign(new Error(reason), { entryPriceDeferred: true });
+          return blocked(reason);
+        };
+        if (fresh > payload.price) return recheck("최종 호가 상승 · 수량/위험 재계산 필요");
         const reason = selectiveSignalReason({ ...record, payload: { ...payload, price: fresh } }, record.strategyConfig);
         if (reason) return blocked(reason);
         limitPrice = fresh;
         const buyingPower = await client.getUsOrderableCash({ exchange: kiwoomExchange, symbol: payload.ticker, price: fresh });
-        if (quantity * fresh > buyingPower.cash || quantity > buyingPower.quantity) return blocked("최종 주문가능금액 감소 · 재계산 필요");
+        if (quantity * fresh > buyingPower.cash || quantity > buyingPower.quantity) return recheck("최종 주문가능금액 감소 · 재계산 필요");
         if (record.strategyConfig?.manualOrders?.length) {
           const { manualOrderSnapshot, cashAfterReservations } = require("./manual-open-orders");
           const snapshot = await manualOrderSnapshot(client, record.strategyConfig.manualOrders, options.tracker.list());
@@ -337,12 +357,28 @@ async function submitPaperOrder(record: SignalRecord, options: ExecutorOptions) 
       }
       orderStrategy = "신호가·현재가 기준 상한 지정가";
     } else {
-      if (record.source === "LOCAL_TAKE_PROFIT") {
+      if (record.indicatorManaged) {
+        const { managedStopQuote, managedStopPrice } = require("../executor/managed-exits");
+        const book = await managedStopQuote(options, payload), bid = managedStopPrice(book);
+        if (record.targetPrice && bid < record.targetPrice) return blocked("익절 목표 미도달 · 최신 매수호가 확인");
+        const scale = bid < 1 ? 10000 : 100;
+        limitPrice = Math.floor(bid * scale + 1e-8) / scale;
+        if (record.targetPrice && limitPrice < record.targetPrice) return blocked("목표가 이하 주문 가격 · 재확인 필요");
+        stopQuoteAt = book.observedAt;
+      } else if (record.strategyId === DAILY && record.source === "LOCAL_LIVE_STOP") {
+        const book = await client.getUsOrderBook({ exchange: kiwoomExchange, symbol: payload.ticker, timeZone: options.strategy?.quoteTimeZone });
+        const bid = require("../executor/managed-exits").managedStopPrice(book);
+        const scale = bid < 1 ? 10000 : 100;
+        limitPrice = Math.floor(bid * scale + 1e-8) / scale;
+        stopQuoteAt = book.observedAt;
+      }
+      if (!record.indicatorManaged && record.source === "LOCAL_TAKE_PROFIT") {
         const quote = await client.getUsQuote({ exchange: kiwoomExchange, symbol: payload.ticker });
         if (!(record.targetPrice > 0) || quote.currentPrice < record.targetPrice) return blocked("익절 목표 미도달 · 보호 재설정");
         limitPrice = Math.max(payload.price, record.targetPrice);
       }
-      orderStrategy = record.originalSignalPrice !== undefined ? "주문 직전 현재가 지정가" : "신호가 지정가";
+      orderStrategy = record.indicatorManaged ? "지표 관리 청산 · 검증된 최신 매수호가 지정가" : stopQuoteAt !== undefined ? "손절 · 보유 증권사 최신 매수호가 지정가"
+        : record.originalSignalPrice !== undefined ? "주문 직전 현재가 지정가" : "신호가 지정가";
     }
     if (!canSubmit()) return blocked("자동매매 OFF · 주문 송신 중지");
     orderRequestedAt = new Date().toISOString();
@@ -363,9 +399,12 @@ async function submitPaperOrder(record: SignalRecord, options: ExecutorOptions) 
     environment: options.environment,
     source: record.source || "TRADINGVIEW", market: exchange, name: payload.name,
     positionEntryRequestId: record.positionEntryRequestId || positionPreview?.managedEntryRequestId,
+    ...(record.manualPlanRevision ? { manualPlanRevision: record.manualPlanRevision } : {}),
+    ...(record.indicatorManaged ? { indicatorManaged: true, indicatorStage: record.indicatorStage } : {}),
     evaluationIssues: record.evaluationIssues || [],
     timeframe: payload.timeframe,
     strategyId: record.strategyId || positionPreview?.strategyId,
+    partialExitPolicy: record.partialExitPolicy,
     cycleRiskCapKrw: positionPreview?.cycleRiskCapKrw,
     entryBelow200: positionPreview?.entryBelow200 === true,
     executionScale: positionPreview?.executionScale,
@@ -411,41 +450,8 @@ async function submitPaperOrder(record: SignalRecord, options: ExecutorOptions) 
   }
 }
 
-async function submitPaperTestOrder(record: SignalRecord, options: ExecutorOptions) {
-  if (record.payload?.paper_order_test !== true) return null;
-  if (!options.enabled) return blocked("PAPER_ORDER_TEST_ENABLED=false");
-  if (record.risk?.verdict !== "PAPER_ENTRY") return blocked(`자동매매 게이트: ${record.risk?.verdict || "없음"}`);
-  if (record.payload.exchange !== "KRX" || record.payload.action !== "BUY") return blocked("KRX 매수 테스트 신호만 허용");
-  if (record.payload.ticker !== options.symbol) return blocked(`허용 종목은 ${options.symbol} 한 종목뿐`);
-
-  try {
-    fs.writeFileSync(options.lockFile, `${JSON.stringify({ requestId: record.requestId, status: "SUBMITTING" })}\n`, {
-      flag: "wx", mode: 0o600,
-    });
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "EEXIST") return blocked("모의주문 1회 테스트가 이미 실행됨");
-    throw error;
-  }
-
-  const order = await options.client.placeDomesticMarketOrder({ side: "BUY", symbol: options.symbol, quantity: 1 });
-  fs.writeFileSync(options.lockFile, `${JSON.stringify({ requestId: record.requestId, orderNo: order.orderNo, status: order.status })}\n`, { mode: 0o600 });
-  return options.tracker.record({ ...order, filledQuantity: 0, remainingQuantity: 1, source: "TRADINGVIEW_TEST" });
-}
-
-async function trackPaperTestOrder(order: any, options: ExecutorOptions) {
-  for (let attempt = 0; attempt < (options.attempts ?? 15); attempt += 1) {
-    const rows = await options.client.getDomesticOrderExecutions({ symbol: order.symbol });
-    const current = rows.find((item: any) => item.orderNo === order.orderNo);
-    if (current) {
-      const saved = options.tracker.record({ ...order, ...current });
-      if (["FILLED", "CANCELLED", "REJECTED"].includes(saved.status)) return saved;
-    }
-    await delay(options.delayMs ?? 1000);
-  }
-  return order;
-}
-
 module.exports = {
+  SHARED_EXIT_POLICY,
   domesticSession,
   domesticSessionClock,
   isDomesticBuySession,
@@ -454,7 +460,7 @@ module.exports = {
   isUsMarketClosedError,
   isRetryablePreOrderError,
   isUsOrderSession,
-  isUsRegularSession,
+  isUsOvernightSession,
   nextOrderCheck,
   partialExitQuantity,
   partialExitRatio,
@@ -462,7 +468,6 @@ module.exports = {
   previewTradableQuantity,
   protectedUsBuyLimit,
   refreshPaperOrder,
-  shouldDeferUsEntry,
   shouldDeferEntry,
   shouldDeferOrder,
   shouldDelayEntry,
@@ -470,8 +475,6 @@ module.exports = {
   shouldDelayUsEntry,
   submitPaperOrder,
   trackPaperOrder,
-  submitPaperTestOrder,
-  trackPaperTestOrder,
   usSessionClock,
   usSession,
 };

@@ -55,6 +55,11 @@ function signalFamily(record) {
 
 function positionSignalBlock(record, position) {
   if (record.positionEntryRequestId && record.positionEntryRequestId !== position.entryRequestId) return "종료되거나 교체된 보유 사이클";
+  if (position.manualPlanRevision && (record.payload?.action !== "SELL"
+    || !["LOCAL_LIVE_STOP", "LOCAL_TAKE_PROFIT", "LOCAL_INDICATOR_EXIT"].includes(record.source)
+    || record.positionEntryRequestId !== position.entryRequestId || record.manualPlanRevision !== position.manualPlanRevision)) return "수동 관리 계획은 지정 조건의 청산만 허용";
+  if (position.manualPlanRevision) return ""; // Bound local plan replaces exit rules, not historical entry identity.
+  if (position.strategyId === "LA-1D-RTH-1.0" && !sameTimeframe(position.timeframe, record.payload?.timeframe)) return "일봉 보유에 다른 시간봉 신호 적용 안 함";
   if (emergencyExit(record)) return "";
   if (signalFamily(record) !== position.family) return "다른 전략의 신호 · 현재 보유분 보호";
   return "";
@@ -62,15 +67,18 @@ function positionSignalBlock(record, position) {
 
 // ponytail: one strategy owns each broker/symbol; separate lots only if concurrent strategies are introduced.
 function managedPosition(orders, payload, environment = "mock") {
-  let position = { quantity: 0, timeframe: "", entryAt: 0, entryRequestId: "", stopPrice: 0, averagePrice: 0, family: "LEGACY" };
-  const relevant = orders.filter(order => sameInstrument(order, payload) && (order.environment || "mock") === environment)
-    .sort((a, b) => orderTime(a) - orderTime(b));
+  let position: any = { quantity: 0, timeframe: "", entryAt: 0, entryRequestId: "", stopPrice: 0, averagePrice: 0, family: "LEGACY" };
+  const relevant = orders.filter(order => !order.managementRetired && sameInstrument(order, payload) && (order.environment || "mock") === environment)
+    // Equal timestamps must not let the tracker's newest-revision-first order put an exit before its entry.
+    .sort((a, b) => orderTime(a) - orderTime(b) || Number(a.side === "SELL") - Number(b.side === "SELL"));
   for (const order of relevant) {
     const quantity = Number(order.filledQuantity || 0);
     if (!Number.isInteger(quantity) || quantity <= 0) continue;
     if ((order.side === "BUY" || !order.side) && ["PAPER_ENTRY", "PAPER_ADD"].includes(order.entryType)) {
       if (!position.quantity) position = { quantity: 0, timeframe: normalizedTimeframe(order.timeframe),
-        entryAt: orderTime(order), entryRequestId: order.requestId || "", stopPrice: 0, averagePrice: 0, family: signalFamily(order) };
+        entryAt: orderTime(order), entryRequestId: order.requestId || "", stopPrice: 0, averagePrice: 0, family: signalFamily(order),
+        ...(order.strategyId ? { strategyId: order.strategyId } : {}),
+        ...(order.manualExitPlan ? { manualPlanRevision: order.manualExitPlan.revision } : {}) };
       else if (!sameTimeframe(position.timeframe, order.timeframe)) position.timeframe = "";
       if (position.family !== signalFamily(order)) position.family = "MIXED";
       const price = Number(order.fillPrice);

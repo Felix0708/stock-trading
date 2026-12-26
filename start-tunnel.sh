@@ -5,6 +5,12 @@ cd "$(dirname "$0")"
 env_file=${1:-${SIGNAL_ENV_FILE:-.env.signal}}
 [ -f "$env_file" ] || { printf '설정 파일 없음: %s\n' "$env_file" >&2; exit 1; }
 
+. ./scripts/use-project-node.sh
+if [ "$(node --env-file="$env_file" -p 'process.env.WEBHOOK_ENABLED === "true"')" != true ]; then
+  printf '웹훅 비활성: 터널을 시작하지 않습니다.\n'
+  exit 0
+fi
+
 public_url=${NGROK_PUBLIC_URL:-$(node --env-file="$env_file" -p 'process.env.NGROK_PUBLIC_URL || ""')}
 : "${public_url:?NGROK_PUBLIC_URL을 설정 파일에 입력하세요}"
 

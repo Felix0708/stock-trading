@@ -4,7 +4,8 @@ const { parseEnv } = require("node:util");
 const { KiwoomClient, kiwoomCredentials } = require("../src/brokers/kiwoom-client");
 const { liveReadonlyBroker, checkLiveReadonly } = require("./kiwoom-live-readonly");
 const { loadAccountCredentials } = require("./account-credentials.cjs");
-const { selectiveConfig } = require("../src/trading/selective-strategy");
+const { selectiveConfig, selectiveSessionOpen } = require("../src/trading/selective-strategy");
+const { verifiedEtfs } = require("../src/trading/etf-metadata");
 const { policyFingerprint } = require("../src/trading/policy-study");
 const { loadManualOrders, manualOrderSnapshot, matchesManualOpen } = require("../src/trading/manual-open-orders");
 const ROOT = ".runtime/kiwoom-live-selective";
@@ -47,14 +48,16 @@ function instrumentMetadata(catalog, directories, now = Date.now()) {
   const result = {}, conflicts = new Set<string>();
   for (const row of catalog) {
     const symbol = row.stk_cd, official = listed.get(symbol), name = official?.["Security Name"] || "";
-    if (!official || !String(row.upgb || "").trim() || !["N", "Y"].includes(row.isEtf)
+    if (!official || !["N", "Y"].includes(row.isEtf)
       || !["N", "Y"].includes(official.ETF) || row.isEtf !== official.ETF) continue;
+    const etf = official.ETF === "Y" ? verifiedEtfs[symbol] : null;
+    const sector = etf?.sector || String(row.upgb || "").trim();
     // N is not proof of common equity. Rights, units, preferreds, notes, funds,
     // warrants and ambiguous descriptions never become STOCK by default.
     const common = /\b(common (stock|shares)|ordinary shares?|american deposit[ao]ry (shares|receipts)|ADS\b)/i.test(name)
       && !/\b(preferred|preference|warrants?|rights?|units?|notes?|bonds?|fund|ETN|ETF)\b/i.test(name);
     const kind = official.ETF === "Y" ? "ETF" : common ? "STOCK" : "OTHER";
-    const record = { kind, sector: row.upgb.trim(), source: official.source,
+    const record = etf ? { ...etf, listingSource: official.source } : { kind, sector, source: official.source,
       sectorSource: BROKER_SOURCE, sectorApi: "usa10099", verifiedAt: new Date(now).toISOString() };
     if (result[symbol] && JSON.stringify(result[symbol]) !== JSON.stringify(record)) conflicts.add(symbol);
     else result[symbol] = record;
@@ -136,7 +139,23 @@ function readinessFailureMessage(error) {
   if (error?.code !== "UNMATCHED_OPEN_ORDERS" || !Array.isArray(error.openOrderSummary)
     || !error.openOrderSummary.length || error.openOrderSummary.some(row => !row || !/^[A-Z][A-Z0-9.-]{0,11}$/.test(row.symbol)
       || !["BUY", "SELL"].includes(row.side) || !Number.isSafeInteger(row.remainingQuantity) || row.remainingQuantity < 0)) {
-    return "연결·인증·응답 또는 장부 대조 점검 실패 · 주문 잠금 유지. 로컬 조회 전용 점검이 필요합니다.";
+    const stage = ["설정·장부", "계좌·잔고·현금", "Discord 연결·권한", "미체결 주문 대조", "종목 자료", "최신 호가·주문가능금액", "장부 변경 확인"].includes(error?.readinessStage)
+      ? `${error.readinessStage}: ` : "";
+    const message = String(error?.message || "");
+    const known = new Set(["현재 거래일·분의 호가 증빙 필요", "양방향 호가 누락 또는 역전", "호가 검증 표본 누락",
+      "수동 주문 이력 조회 실패", "확인된 수동 주문의 수량·가격·이력 불일치", "수동 주문 종료 증빙 미확인",
+      "수동 주문 종료 이력과 날짜별 미체결 불일치", "기존 실계좌 장부 형식·환경 확인 필요", "기존 주문 장부 누락 · 빈 계좌로 재시작하지 않습니다.",
+      "Discord 자격·소유자 설정 누락", "Discord 채널 누락·중복", "Discord 조회·기록 권한 부족", "모의·실계좌 채널 충돌",
+      "종목 목록 전체 조회 미완료", "보유 종목 식별 자료 미확인", "종목 종류·출처·검증일 누락",
+      "점검 중 장부 변경 · 다시 점검 필요", "준비 점검 갱신 또는 정책 재검토 필요", "재개 점검·장부 변경 확인 필요"]);
+    const reason = known.has(message) ? message
+      : error?.brokerMaintenance ? "키움 서비스 점검 중"
+      : error?.brokerUnavailable ? "키움 응답 지연이 재시도 후에도 계속됨"
+      : /통신 실패|fetch failed|timeout|timed out|ENOTFOUND|ECONNRESET/i.test(message) ? "서버 연결 실패 또는 응답 시간 초과"
+      : /401|403|인증|AppKey|App Key|App Secret|Invalid Token|Missing Access|Missing Permissions/i.test(message) ? "인증 또는 접근 권한 확인 필요"
+      : ["TypeError", "ReferenceError", "SyntaxError"].includes(error?.name) ? "프로그램 또는 저장 자료 형식 오류"
+      : "서버 응답 또는 저장 자료를 확인하지 못함";
+    return `${stage}${reason}. 자동매매는 시작되지 않았습니다. 기존 주문·장부는 유지했습니다.`;
   }
   const groups = new Map();
   for (const row of error.openOrderSummary) {
@@ -145,6 +164,33 @@ function readinessFailureMessage(error) {
     group.count++; group.quantity += row.remainingQuantity; groups.set(key, group);
   }
   return `자동매매 장부와 연결되지 않은 미체결 ${error.openOrderSummary.length}건: ${[...groups].map(([key, value]) => `${key} ${value.count}건·잔량 ${value.quantity}주`).join(" / ")}\n수동 주문인지 앱에서 확인하세요. 임의 취소·자동 편입·미체결 무시는 하지 않았으며 실계좌 실행은 시작되지 않았습니다.`;
+}
+
+async function readinessStep(stage, read) {
+  try { return await read(); }
+  catch (error) { error.readinessStage ??= stage; throw error; }
+}
+
+// A closed market cannot supply a current-minute quote. This defers only the
+// startup sample; every actual BUY still requires fresh quotes/cash in the executor.
+async function checkTradingReadiness(reader, catalog, config, now = Date.now(), executionMode = "signals") {
+  // No automatic entry in this mode. Quote freshness remains mandatory at each actual exit.
+  if (executionMode === "manual-exits") return { freshTwoSidedQuotes: "CHECK_AT_EXIT", noMarginBuyingPowerQuery: "NOT_REQUIRED_NO_AUTO_BUY" };
+  if (!selectiveSessionOpen("SELL", now, config.id)) return { freshTwoSidedQuotes: "WAITING_FOR_MARKET", noMarginBuyingPowerQuery: "WAITING_FOR_MARKET" };
+  return readinessStep("최신 호가·주문가능금액", async () => {
+    for (const symbol of ["GOOGL", "SPY"]) {
+      const row = catalog.find(r => r.stk_cd === symbol);
+      if (!row) throw Error("호가 검증 표본 누락");
+      const book = await reader.getUsOrderBook({ exchange: row.stex_tp, symbol, timeZone: config.quoteTimeZone });
+      await reader.getUsOrderableCash({ exchange: row.stex_tp, symbol, price: book.ask });
+    }
+    return { freshTwoSidedQuotes: "PASS", noMarginBuyingPowerQuery: "PASS" };
+  });
+}
+
+function saveReadinessFailure(error, resume) {
+  if (fs.existsSync(ROOT)) fs.writeFileSync(path.join(ROOT, resume ? "resume-readiness.json" : "readiness.json"),
+    JSON.stringify({ checkedAt: new Date().toISOString(), status: "FAILED", ordersEnabled: false, reason: readinessFailureMessage(error) }), { mode: 0o600 });
 }
 
 function stateIsolation(env, source, resume = false) {
@@ -184,8 +230,9 @@ async function checkDiscord(env, source) {
   const targets = ["ORDER", "EXECUTION", "JOURNAL", "PORTFOLIO", "SYSTEM"].map(k => resolve(env[`ACCOUNT_${k}_CHANNEL`]));
   const mock = ["ORDER", "EXECUTION", "JOURNAL", "PORTFOLIO", "SYSTEM"].map(k => resolve(source[`ACCOUNT_${k}_CHANNEL`]));
   if (new Set(targets.map(c => c.id)).size !== 5 || targets.some(c => mock.some(m => m.id === c.id))) throw Error("모의·실계좌 채널 충돌");
-  const inputs = (env.ACCOUNT_SOURCE_CHANNEL_IDS || "").split(",").filter(Boolean).map(resolve);
-  if (!inputs.length || !(env.ACCOUNT_SOURCE_BOT_IDS || "").split(",").every(s => /^\d+$/.test(s))) throw Error("신뢰 신호 설정 누락");
+  const { sourceChannelIds, sourceBotIds } = require("../src/executor/manual-exit-plans").signalSubscriptions(env);
+  const inputs = [...sourceChannelIds].map(resolve);
+  if ([...sourceBotIds].some(s => !/^\d+$/.test(s))) throw Error("신뢰 신호 설정 누락");
   const required = ["ViewChannel", "ReadMessageHistory", "SendMessages", "EmbedLinks"].map(k => PermissionsBitField.Flags[k]);
   for (const channel of [...targets, ...inputs]) {
     let bits = roles.filter(r => r.id === guild || member.roles.includes(r.id)).reduce((b, r) => b | BigInt(r.permissions), 0n);
@@ -204,31 +251,31 @@ async function checkDiscord(env, source) {
   return "PASS";
 }
 
-async function main({ resume = false } = {}) {
+async function main({ resume = false, quiet = false } = {}) {
   const profile = parseEnv(fs.readFileSync(".env.account.live", "utf8"));
   const source = parseEnv(fs.readFileSync(".env.account", "utf8"));
   const env = loadAccountCredentials({ ...profile });
   const broker = liveReadonlyBroker(env, env); // Locked before any network request.
-  const report: any = { checkedAt: new Date().toISOString(), ordersEnabled: false, stateIsolation: stateIsolation(env, source, resume) };
+  const report: any = { checkedAt: new Date().toISOString(), ordersEnabled: false, stateIsolation: await readinessStep("설정·장부", () => stateIsolation(env, source, resume)) };
   const before = resume ? stateDigest(env) : null;
   fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 });
-  Object.assign(report, await checkLiveReadonly(broker));
-  report.discordRoutingAndPermissions = await checkDiscord(env, source);
+  Object.assign(report, await readinessStep("계좌·잔고·현금", () => checkLiveReadonly(broker)));
+  report.discordRoutingAndPermissions = await readinessStep("Discord 연결·권한", () => checkDiscord(env, source));
   const reader = marketReader(env);
-  const open = await reader.getUsOpenOrders();
+  const open = await readinessStep("미체결 주문 대조", () => reader.getUsOpenOrders());
   report.todayOpenOrders = open.length === 0 ? "NONE_IN_TODAY_QUERY" : "REVIEW_REQUIRED";
   if (resume) {
     const saved = resumeState(env);
     const confirmed = loadManualOrders(env.ACCOUNT_MANUAL_ORDERS_FILE);
-    const snapshot = confirmed.length ? await manualOrderSnapshot(reader, confirmed, saved.orders) : null;
-    report.resumeOpenOrders = resumeOpenOrders(snapshot?.open || open, saved.orders, Date.now(), snapshot?.pending || []);
+    const snapshot = confirmed.length ? await readinessStep("미체결 주문 대조", () => manualOrderSnapshot(reader, confirmed, saved.orders)) : null;
+    report.resumeOpenOrders = await readinessStep("미체결 주문 대조", () => resumeOpenOrders(snapshot?.open || open, saved.orders, Date.now(), snapshot?.pending || []));
     if (open.length) report.todayOpenOrders = "RECONCILED";
     report.manualPending = (snapshot?.pending || []).map(o => ({ symbol: o.symbol, remainingQuantity: o.remainingQuantity }));
     report.manualReservedUsd = (snapshot?.pending || []).reduce((sum, o) => sum + o.remainingQuantity * o.limitPrice, 0);
     report.savedAutoTrading = saved.receipts.autoTrading;
     report.savedLossStop = saved.receipts.selective?.stopped === true || saved.receipts.selective?.dailyStopped === true;
   }
-  const catalog = await reader.post("/api/us/stkinfo", { apiId: "usa10099", authorization: true, body: { stex_tp: "%" } });
+  const catalog = await readinessStep("종목 자료", () => reader.post("/api/us/stkinfo", { apiId: "usa10099", authorization: true, body: { stex_tp: "%" } }));
   if (!Array.isArray(catalog.list) || catalog.pagination?.more) throw Error("종목 목록 전체 조회 미완료");
   const file = env.ACCOUNT_INSTRUMENT_METADATA_FILE;
   if (!resume) {
@@ -255,15 +302,8 @@ async function main({ resume = false } = {}) {
   report.holdingsMetadata = accountSymbols.every(symbol => instruments[symbol]) ? "PASS" : "INCOMPLETE";
   report.unclassifiedAccountSymbols = [...new Set(accountSymbols.filter(symbol => instruments[symbol]?.sectorUnverified))];
   if (report.holdingsMetadata !== "PASS" || (!resume && open.length)) throw Error("보유 자료 또는 당일 미체결 검토 필요");
-  for (const symbol of ["GOOGL", "SPY"]) {
-    const row = catalog.list.find(r => r.stk_cd === symbol);
-    if (!row) throw Error("호가 검증 표본 누락");
-    const book = await reader.getUsOrderBook({ exchange: row.stex_tp, symbol, timeZone: config.quoteTimeZone });
-    await reader.getUsOrderableCash({ exchange: row.stex_tp, symbol, price: book.ask });
-  }
+  Object.assign(report, await checkTradingReadiness(reader, catalog.list, config, Date.now(), env.ACCOUNT_EXECUTION_MODE));
   report.quoteTimeZone = config.quoteTimeZone;
-  report.freshTwoSidedQuotes = "PASS";
-  report.noMarginBuyingPowerQuery = "PASS";
   report.calculatedPolicyHash = policyFingerprint(env); // Evidence only, never approves the policy.
   report.remainingOperatorChecks = ["POLICY_APPROVAL", "BROKER_STOP_ACCEPTANCE_NOT_TESTED"];
   report.status = "PREPARED_NOT_ACTIVE";
@@ -274,13 +314,13 @@ async function main({ resume = false } = {}) {
   }
   report.checkedAt = new Date().toISOString();
   fs.writeFileSync(path.join(ROOT, resume ? "resume-readiness.json" : "readiness.json"), JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
-  console.log(JSON.stringify(report));
+  if (!quiet) console.log(JSON.stringify(report));
   return report;
 }
 
 if (require.main === module) main({ resume: process.argv.includes("--resume") }).catch(error => {
-  if (fs.existsSync(ROOT)) fs.writeFileSync(path.join(ROOT, process.argv.includes("--resume") ? "resume-readiness.json" : "readiness.json"), JSON.stringify({ checkedAt: new Date().toISOString(), status: "FAILED", ordersEnabled: false, reason: readinessFailureMessage(error) }), { mode: 0o600 });
+  saveReadinessFailure(error, process.argv.includes("--resume"));
   console.error(readinessFailureMessage(error));
   process.exitCode = 1;
 });
-module.exports = { marketReader, parseDirectory, instrumentMetadata, holdingOnlyMetadata, stateIsolation, resumeState, stateDigest, resumeOpenOrders, readinessFailureMessage, main };
+module.exports = { marketReader, parseDirectory, instrumentMetadata, holdingOnlyMetadata, stateIsolation, resumeState, stateDigest, resumeOpenOrders, readinessFailureMessage, readinessStep, checkTradingReadiness, saveReadinessFailure, checkDiscord, main };
