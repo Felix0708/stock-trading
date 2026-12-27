@@ -1616,6 +1616,17 @@ async function startTunnelStartupNotifier(
 }
 
 async function refreshSignalReports() {
+  const realTimeCategories = SIGNAL_CHANNELS.filter(name => !["주간성과", "월간결산"].includes(name));
+  const needsWork = SIGNAL_MARKETS.some(market => {
+    const prefix = market.id === "US" ? "" : `${market.id}:`;
+    if (["주간성과", "월간결산"].some(name => findTextChannelByName(marketChannelName(market, name), market.category))) return true;
+    return realTimeCategories.some(name => {
+      const marker = `${prefix}seed:${name}`;
+      return !(state.usSignalReports[marker]?.done && state.usSignalReports[marker]?.version === 3)
+        && Boolean(findTextChannelByName(marketChannelName(market, name), market.category));
+    });
+  });
+  if (!needsWork) return;
   const file = path.resolve(ROOT, WEBHOOK_LOG_FILE);
   // ponytail: reuse the small local signal log; add an incremental index if reading it becomes costly.
   const records = (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "").split("\n").filter(Boolean).flatMap(line => {
@@ -1654,13 +1665,12 @@ async function refreshSignalReports() {
       state.usSignalReports[reportKey] = { ids: ids.slice(0, cards.length), hash }; saveState();
     }
     // One-time display migration only. These cards contain no execution envelope and never replay orders.
-    const realTimeCategories = ["관찰", "진입", "추매", "관리", "청산", "모멘텀", "peg"];
     for (const name of realTimeCategories) {
       const marker = `${prefix}seed:${name}`, channel = findTextChannelByName(marketChannelName(market, name), market.category);
       if (!channel || (state.usSignalReports[marker]?.done && state.usSignalReports[marker]?.version === 3)) continue;
-      const rows = recent.filter(r => signalCategory(r) === name).slice(-5);
+      const rows = (realTimeCategories.length === 1 ? recent : recent.filter(r => signalCategory(r) === name)).slice(-5);
       const ids = state.usSignalReports[marker]?.ids || [];
-      const cards = rows.length ? rows.map(signalCard) : [{ color: 0x5865F2, title: `${name} 신호`, description: "최근 72시간에 수신한 해당 신호가 없습니다. 새 신호부터 이 채널에 표시합니다." }];
+      const cards = rows.length ? rows.map(signalCard) : [{ color: 0x5865F2, title: `${market.label} ${name}`, description: "최근 72시간에 수신한 해당 신호가 없습니다. 새 신호부터 이 채널에 표시합니다." }];
       for (let i = 0; i < cards.length; i++) {
         const message = await editOrSend(channel, ids[i], { embeds: [cards[i]], components:rows[i]?signalCardComponents(rows[i]):[], allowedMentions: { parse: [] } });
         ids[i] = message.id; state.usSignalReports[marker] = { ids }; saveState();

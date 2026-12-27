@@ -616,9 +616,9 @@ signal(SIGPIPE, SIG_DFL)
 capture.bind()
 if !AXIsProcessTrusted() { exit(2) }
 if inboxEnabled { if manageInbox { windowManager.tick() }; inbox.scan(extraWindows: [windowManager.owned].compactMap { $0 }); capture.health() }
-let inboxTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
+let inboxTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in
     if inboxEnabled { if manageInbox { windowManager.tick() }; inbox.scan(extraWindows: [windowManager.owned].compactMap { $0 }) }
 }
-let scanTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in capture.bind(); capture.scan(reason: "reconcile") }
+let scanTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in capture.bind(); capture.scan(reason: "reconcile") }
 let healthTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in capture.health() }
 RunLoop.current.run()
