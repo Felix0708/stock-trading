@@ -2275,6 +2275,7 @@ function createAccountRuntime({ brokers, receipts, client, readOnly = false, sou
         } catch (error) { queryError ||= error; }
       }
       const symbols = new Map(orders.filter(order => order.entryType && !order.managementRetired).map(order => [`${order.market}:${order.symbol}`, order]));
+      for (const key of [...unresolved]) if (!symbols.has(key)) unresolved.delete(key);
       for (const order of symbols.values() as Iterable<any>) {
         if (manualOnly(broker, order.symbol)) { unresolved.delete(`${order.market}:${order.symbol}`); continue; }
         const payload = { ticker: order.symbol, exchange: order.market, action: "SELL", koreanName: order.koreanName, name: order.name };
