@@ -84,7 +84,7 @@ const AUTO_BRIEFING_ENABLED = process.env.AUTO_BRIEFING_ENABLED === "true";
 const AUTO_BRIEFING_CHANNEL = process.env.AUTO_BRIEFING_CHANNEL || "시장-브리핑";
 const AUTO_BRIEFING_TIMEZONE = process.env.AUTO_BRIEFING_TIMEZONE || "Asia/Seoul";
 const AUTO_BRIEFING_WEEKDAYS_ONLY = process.env.AUTO_BRIEFING_WEEKDAYS_ONLY !== "false";
-const AUTO_BRIEFING_TIMES = (process.env.AUTO_BRIEFING_TIMES || "08:30,15:40,22:00")
+const AUTO_BRIEFING_TIMES = (process.env.AUTO_BRIEFING_TIMES || "08:30,16:00,22:00")
   .split(",")
   .map((value) => value.trim())
   .filter(Boolean);
@@ -879,7 +879,7 @@ function zonedClock(now = new Date(), timeZone = AUTO_BRIEFING_TIMEZONE) {
 
 function scheduledTopic(time) {
   if (time === "08:30") return "장전 브리핑: 밤사이 미국 주요 지수·업종, 미국 10년물 금리, 달러인덱스·원달러·유가·VIX, 주요 뉴스와 오늘 한국 시장의 기회·위험을 최신 자료로 확인하세요. 앞으로 5거래일의 경제지표·중앙은행·실적 등 주요 이벤트도 날짜와 시간대로 정리하세요.";
-  if (time === "15:40") return "국내장 마감 복기: 코스피·코스닥 종가와 등락, 거래대금, 외국인·기관 수급, 원달러, 아시아 주요 지수, 주도 업종·종목과 뉴스를 최신 자료로 확인하세요. 다음 5거래일의 경제지표·중앙은행·실적 등 주요 이벤트와 다음 거래일 위험도 날짜와 시간대로 정리하세요.";
+  if (time === "16:00") return "국내장 마감 복기: 코스피·코스닥 종가와 등락, 거래대금, 외국인·기관 수급, 원달러, 아시아 주요 지수, 주도 업종·종목과 뉴스를 최신 자료로 확인하세요. 다음 5거래일의 경제지표·중앙은행·실적 등 주요 이벤트와 다음 거래일 위험도 날짜와 시간대로 정리하세요.";
   if (time === "22:00" || time === "23:00") return "미국장 준비: S&P500·나스닥 선물, 미국 2년·10년물 금리, 달러인덱스·유가·VIX, 주요 실적과 뉴스를 최신 자료로 확인하세요. 앞으로 5거래일의 경제지표·중앙은행·실적 등 주요 이벤트를 날짜와 시간대로 정리하고 가능한 장세 시나리오와 반대 근거를 제시하세요.";
   return "현재 시점 자동 시장 브리핑: 최신 시장 자료와 뉴스를 확인하고 기회, 반대 근거, 핵심 위험을 정리하세요.";
 }
@@ -962,7 +962,7 @@ function morningBriefingSources(marketPrompt, filings) {
 
 async function briefingSourceContext(clock) {
   const [market,publicData] = await Promise.all([
-    clock.time === "15:40" ? domesticCloseContext(clock) : usMarketContext(clock),
+    clock.time === "16:00" ? domesticCloseContext(clock) : usMarketContext(clock),
     collectMarketBriefing(clock),
   ]);
   const result = {
@@ -2255,7 +2255,7 @@ function validateConfig() {
     throw new Error("AGY_TIMEOUT_MS는 10000 이상의 숫자여야 합니다.");
   }
   if (!AUTO_BRIEFING_TIMES.length || AUTO_BRIEFING_TIMES.some((value) => !/^([01]\d|2[0-3]):[0-5]\d$/.test(value))) {
-    throw new Error("AUTO_BRIEFING_TIMES는 08:30,15:40처럼 HH:MM 형식이어야 합니다.");
+    throw new Error("AUTO_BRIEFING_TIMES는 08:30,16:00처럼 HH:MM 형식이어야 합니다.");
   }
   const allowedBriefingTimes = new Set([...AUTO_BRIEFING_TIMES, ...effectiveBriefingTimes(AUTO_BRIEFING_TIMES)]);
   if (MANUAL_BRIEFING_TIME && !allowedBriefingTimes.has(MANUAL_BRIEFING_TIME)) {
@@ -2360,13 +2360,13 @@ async function selfTest() {
   assert.deepEqual(modelChain({ model: "A", fallbackModels: ["B", "A", "C"] }), ["A", "B", "C", CODEX_FALLBACK_MODEL]);
   assert.equal(shouldFallbackToNextModel(new Error("HTTP 429 resource exhausted")), true);
   assert.equal(shouldFallbackToNextModel(new Error("invalid payload")), false);
-  const scheduleClock = { date: "2026-09-10", time: "18:30" }, times = ["08:30", "15:40", "22:00"];
+  const scheduleClock = { date: "2026-09-10", time: "18:30" }, times = ["08:30", "16:00", "22:00"];
   const nowMs = Date.parse("2026-09-10T09:30:00Z");
-  if (dueBriefingTime(scheduleClock, times, {}, nowMs, 900000) !== "15:40") throw Error("브리핑 지연 통합 실패");
+  if (dueBriefingTime(scheduleClock, times, {}, nowMs, 900000) !== "16:00") throw Error("브리핑 지연 통합 실패");
   if (dueBriefingTime({ ...scheduleClock, time: "07:00" }, times, {}, nowMs, 900000)) throw Error("미래 브리핑 실행 차단 실패");
-  if (dueBriefingTime(scheduleClock, times, { "2026-09-10|15:40": { status: "COMPLETED" } }, nowMs, 900000)) throw Error("완료 브리핑 중복 차단 실패");
-  if (dueBriefingTime(scheduleClock, times, { "2026-09-10|15:40": { status: "FAILED", failedAt: new Date(nowMs - 60000).toISOString() } }, nowMs, 900000)) throw Error("브리핑 실패 재시도 간격 실패");
-  if (dueBriefingTime(scheduleClock, times, { "2026-09-10|15:40": { status: "RUNNING", startedAt: new Date(nowMs - 1000000).toISOString() } }, nowMs, 900000) !== "15:40") throw Error("중단 브리핑 복구 실패");
+  if (dueBriefingTime(scheduleClock, times, { "2026-09-10|16:00": { status: "COMPLETED" } }, nowMs, 900000)) throw Error("완료 브리핑 중복 차단 실패");
+  if (dueBriefingTime(scheduleClock, times, { "2026-09-10|16:00": { status: "FAILED", failedAt: new Date(nowMs - 60000).toISOString() } }, nowMs, 900000)) throw Error("브리핑 실패 재시도 간격 실패");
+  if (dueBriefingTime(scheduleClock, times, { "2026-09-10|16:00": { status: "RUNNING", startedAt: new Date(nowMs - 1000000).toISOString() } }, nowMs, 900000) !== "16:00") throw Error("중단 브리핑 복구 실패");
   const parsed = parseAgyJson(JSON.stringify({ response: "답변" }));
   if (parsed.text !== "답변") throw new Error("Antigravity JSON 파서 실패");
   if (parseAgyJson(JSON.stringify({ error: "실패" })).text) throw new Error("Antigravity 오류 응답 처리 실패");
@@ -2480,8 +2480,8 @@ async function selfTest() {
   if (clock.date !== "2026-08-08" || clock.time !== "08:30" || clock.weekday !== "Sat") throw new Error("자동 브리핑 시간대 계산 실패");
   if (!scheduledTopic("08:30").includes("장전 브리핑")) throw new Error("자동 브리핑 주제 선택 실패");
   if (!scheduledTopic("23:00").includes("미국장 준비")) throw new Error("미국 표준시 브리핑 주제 선택 실패");
-  if (effectiveBriefingTimes(["08:30", "15:40", "22:00"], new Date("2026-07-15T12:00:00Z")).join(",") !== "08:30,15:40,22:00") throw new Error("미국 서머타임 브리핑 시각 실패");
-  if (effectiveBriefingTimes(["08:30", "15:40", "22:00"], new Date("2026-12-29T12:00:00Z")).join(",") !== "08:30,15:40,23:00") throw new Error("미국 표준시 브리핑 시각 실패");
+  if (effectiveBriefingTimes(["08:30", "16:00", "22:00"], new Date("2026-07-15T12:00:00Z")).join(",") !== "08:30,16:00,22:00") throw new Error("미국 서머타임 브리핑 시각 실패");
+  if (effectiveBriefingTimes(["08:30", "16:00", "22:00"], new Date("2026-12-29T12:00:00Z")).join(",") !== "08:30,16:00,23:00") throw new Error("미국 표준시 브리핑 시각 실패");
   const morningSources = morningBriefingSources("지표", "2. 익명 상태\n3. 공시");
   if (!(morningSources.indexOf("1. 최근 지표") < morningSources.indexOf("2. 익명 상태")
       && morningSources.indexOf("2. 익명 상태") < morningSources.indexOf("3. 공시")

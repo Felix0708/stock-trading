@@ -74,7 +74,7 @@ async function collectMarketBriefing(clock,{read=readPublic,now=Date.now()}={}) 
   const blsUrl=y=>`https://www.bls.gov/schedule/${y}/home.htm`;
   const tasks=[
     ...[["^GSPC","S&P500 지수"],["^IXIC","나스닥 종합 지수"],["ES=F","S&P500 선물"],["NQ=F","나스닥100 선물"],["^VIX","VIX 지수"],["DX-Y.NYB","달러인덱스"],["CL=F","WTI 원유 선물 USD"],["KRW=X","달러·원 환율 KRW/USD"],
-      ...(clock.time==="15:40"?[["^KS11","코스피 지수"],["^KQ11","코스닥 지수"],["^N225","닛케이 지수"]]:[])].map(([symbol,label])=>({name:label,url:`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=5d&interval=1d`,parse:raw=>[marketQuote(raw,symbol,label,now,asian.has(symbol)?6:4)]})),
+      ...(clock.time==="16:00"?[["^KS11","코스피 지수"],["^KQ11","코스닥 지수"],["^N225","닛케이 지수"]]:[])].map(([symbol,label])=>({name:label,url:`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=5d&interval=1d`,parse:raw=>[marketQuote(raw,symbol,label,now,asian.has(symbol)?6:4)]})),
     {name:"미국 공식 금리",url:treasuryUrl(year),fallbackUrl:month===0&&day<=7?treasuryUrl(year-1):null,parse:raw=>[treasuryRates(raw,now)]},
     {name:"시장 뉴스",url:"https://finance.yahoo.com/rss/headline?s=%5EGSPC,%5EIXIC&region=US&lang=en-US",parse:raw=>newsItems(raw,now)},
     {name:"연준 발표",url:"https://www.federalreserve.gov/feeds/press_all.xml",parse:raw=>newsItems(raw,now).slice(0,2)},
