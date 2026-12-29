@@ -880,7 +880,7 @@ function zonedClock(now = new Date(), timeZone = AUTO_BRIEFING_TIMEZONE) {
 function scheduledTopic(time) {
   if (time === "08:30") return "장전 브리핑: 밤사이 미국 주요 지수·업종, 미국 10년물 금리, 달러인덱스·원달러·유가·VIX, 주요 뉴스와 오늘 한국 시장의 기회·위험을 최신 자료로 확인하세요. 앞으로 5거래일의 경제지표·중앙은행·실적 등 주요 이벤트도 날짜와 시간대로 정리하세요.";
   if (time === "15:40") return "국내장 마감 복기: 코스피·코스닥 종가와 등락, 거래대금, 외국인·기관 수급, 원달러, 아시아 주요 지수, 주도 업종·종목과 뉴스를 최신 자료로 확인하세요. 다음 5거래일의 경제지표·중앙은행·실적 등 주요 이벤트와 다음 거래일 위험도 날짜와 시간대로 정리하세요.";
-  if (time === "22:00") return "미국장 준비: S&P500·나스닥 선물, 미국 2년·10년물 금리, 달러인덱스·유가·VIX, 주요 실적과 뉴스를 최신 자료로 확인하세요. 앞으로 5거래일의 경제지표·중앙은행·실적 등 주요 이벤트를 날짜와 시간대로 정리하고 가능한 장세 시나리오와 반대 근거를 제시하세요.";
+  if (time === "22:00" || time === "23:00") return "미국장 준비: S&P500·나스닥 선물, 미국 2년·10년물 금리, 달러인덱스·유가·VIX, 주요 실적과 뉴스를 최신 자료로 확인하세요. 앞으로 5거래일의 경제지표·중앙은행·실적 등 주요 이벤트를 날짜와 시간대로 정리하고 가능한 장세 시나리오와 반대 근거를 제시하세요.";
   return "현재 시점 자동 시장 브리핑: 최신 시장 자료와 뉴스를 확인하고 기회, 반대 근거, 핵심 위험을 정리하세요.";
 }
 
@@ -1727,16 +1727,27 @@ function dueBriefingTime(clock, times, runs, nowMs, runningTimeoutMs) {
   return retryAt > nowMs ? "" : time;
 }
 
+function isUsDst(now = new Date()) {
+  return new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", timeZoneName: "shortOffset" })
+    .formatToParts(now).find((part) => part.type === "timeZoneName")?.value === "GMT-4";
+}
+
+function effectiveBriefingTimes(times, now = new Date()) {
+  if (AUTO_BRIEFING_TIMEZONE !== "Asia/Seoul" || isUsDst(now)) return times;
+  return [...new Set(times.map((time) => (time === "22:00" ? "23:00" : time)))];
+}
+
 async function checkScheduledBriefing(now = new Date(), forceTime = "") {
   if (!AUTO_BRIEFING_ENABLED || briefingInProgress) return false;
   const clock = zonedClock(now);
   if (AUTO_BRIEFING_WEEKDAYS_ONLY && ["Sat", "Sun"].includes(clock.weekday)) return false;
+  const scheduleTimes = effectiveBriefingTimes(AUTO_BRIEFING_TIMES, now);
   const actualTime = clock.time;
-  const time = forceTime || dueBriefingTime(clock, AUTO_BRIEFING_TIMES, state.scheduledRuns, now.getTime(), Math.max(AI_TIMEOUT_MS + 60000, 900000));
-  if (!time || !AUTO_BRIEFING_TIMES.includes(time)) return false;
+  const time = forceTime || dueBriefingTime(clock, scheduleTimes, state.scheduledRuns, now.getTime(), Math.max(AI_TIMEOUT_MS + 60000, 900000));
+  if (!time || (!scheduleTimes.includes(time) && !AUTO_BRIEFING_TIMES.includes(time))) return false;
   clock.time = time;
   const runKey = forceTime ? `${clock.date}|${clock.time}|manual-${Date.now()}` : `${clock.date}|${clock.time}`;
-  const missedTimes = forceTime ? [] : AUTO_BRIEFING_TIMES.filter(value => value <= time
+  const missedTimes = forceTime ? [] : scheduleTimes.filter(value => value <= time
     && !["COMPLETED", "SUPERSEDED"].includes(state.scheduledRuns[`${clock.date}|${value}`]?.status));
   const recovery = !forceTime && actualTime !== time;
   const channel = findBriefingChannel();
@@ -1803,7 +1814,8 @@ async function checkScheduledBriefing(now = new Date(), forceTime = "") {
 
 function startBriefingScheduler() {
   if (!AUTO_BRIEFING_ENABLED) return;
-  console.log(`자동 브리핑: 평일 ${AUTO_BRIEFING_TIMES.join(", ")} (${AUTO_BRIEFING_TIMEZONE}) #${AUTO_BRIEFING_CHANNEL}`);
+  const activeTimes = effectiveBriefingTimes(AUTO_BRIEFING_TIMES);
+  console.log(`자동 브리핑: 평일 ${activeTimes.join(", ")} (${AUTO_BRIEFING_TIMEZONE} · 미국 ${isUsDst() ? "서머타임" : "표준시"}) #${AUTO_BRIEFING_CHANNEL}`);
   void checkScheduledBriefing().catch((error) => console.error("자동 브리핑 실패:", error));
   setInterval(() => {
     void checkScheduledBriefing().catch((error) => console.error("자동 브리핑 실패:", error));
@@ -2245,7 +2257,8 @@ function validateConfig() {
   if (!AUTO_BRIEFING_TIMES.length || AUTO_BRIEFING_TIMES.some((value) => !/^([01]\d|2[0-3]):[0-5]\d$/.test(value))) {
     throw new Error("AUTO_BRIEFING_TIMES는 08:30,15:40처럼 HH:MM 형식이어야 합니다.");
   }
-  if (MANUAL_BRIEFING_TIME && !AUTO_BRIEFING_TIMES.includes(MANUAL_BRIEFING_TIME)) {
+  const allowedBriefingTimes = new Set([...AUTO_BRIEFING_TIMES, ...effectiveBriefingTimes(AUTO_BRIEFING_TIMES)]);
+  if (MANUAL_BRIEFING_TIME && !allowedBriefingTimes.has(MANUAL_BRIEFING_TIME)) {
     throw new Error("MANUAL_BRIEFING_TIME은 AUTO_BRIEFING_TIMES에 포함된 시간이어야 합니다.");
   }
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(TELEGRAM_COLLECT_TIME)) {
@@ -2466,6 +2479,9 @@ async function selfTest() {
   const clock = zonedClock(new Date("2026-08-07T23:30:00.000Z"));
   if (clock.date !== "2026-08-08" || clock.time !== "08:30" || clock.weekday !== "Sat") throw new Error("자동 브리핑 시간대 계산 실패");
   if (!scheduledTopic("08:30").includes("장전 브리핑")) throw new Error("자동 브리핑 주제 선택 실패");
+  if (!scheduledTopic("23:00").includes("미국장 준비")) throw new Error("미국 표준시 브리핑 주제 선택 실패");
+  if (effectiveBriefingTimes(["08:30", "15:40", "22:00"], new Date("2026-07-15T12:00:00Z")).join(",") !== "08:30,15:40,22:00") throw new Error("미국 서머타임 브리핑 시각 실패");
+  if (effectiveBriefingTimes(["08:30", "15:40", "22:00"], new Date("2026-12-29T12:00:00Z")).join(",") !== "08:30,15:40,23:00") throw new Error("미국 표준시 브리핑 시각 실패");
   const morningSources = morningBriefingSources("지표", "2. 익명 상태\n3. 공시");
   if (!(morningSources.indexOf("1. 최근 지표") < morningSources.indexOf("2. 익명 상태")
       && morningSources.indexOf("2. 익명 상태") < morningSources.indexOf("3. 공시")
