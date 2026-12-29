@@ -437,11 +437,15 @@ function buildStoredWebhookContext(topic, jsonl, now = Date.now(), recentSignals
   if (recentSignals || isWatchlistQuestion) {
     const seen = new Set();
     selected = records.filter((record) => {
+      if (recentSignals) {
+        const ts = Date.parse(record.receivedAt);
+        if (!Number.isFinite(ts) || now - ts > 14 * 86_400_000) return false;
+      }
       const key = `${record.payload.exchange}:${record.payload.ticker}${recentSignals ? `:${record.payload.timeframe}` : ""}`;
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
-    }).slice(0, 20);
+    }).slice(0, recentSignals ? 10 : 20);
   } else {
     const words = String(topic).split(/\s+/).map(normalizeName).filter((word) => word.length >= 2);
     const shortened = words.map((word) => word.replace(/(?:어때|어떻게|분석|봐줘|알려줘|토론|해줘).*$/, "")).filter((word) => word.length >= 2);
@@ -468,7 +472,9 @@ function buildStoredWebhookContext(topic, jsonl, now = Date.now(), recentSignals
     : "저장된 유효한 실제 웹훅: 0건. 테스트·검증 실패 기록은 제외했습니다.";
   if (!selected.length) return [
     coverage,
-    records.length
+    recentSignals && records.length
+      ? "최근 14일 이내 수신된 신규 신호가 없습니다. 오래된 과거 신호를 개별 나열하지 말고 한 줄로만 요약하세요."
+      : records.length
       ? "질문에 나온 종목과 일치하는 기록만 없습니다. 이를 전체 웹훅 미수신이나 시스템 연결 장애로 표현하지 마세요."
       : "현재 저장 로그에서 참고 가능한 실제 신호를 찾지 못했습니다. 이것만으로 연결 장애라고 단정하지 마세요.",
     "지표의 현재 상태를 추측하지 말고, 공개 웹 검색으로 확인 가능한 종목·시장 정보만 토론하세요.",
@@ -2506,6 +2512,7 @@ async function selfTest() {
       || !recentWebhookContext.includes("4일 전") || recentWebhookContext.includes("005930")
       || !recentWebhookContext.includes("체결의 증거가 아닙니다")) throw new Error("브리핑 최근 신호·타임프레임·시각 문맥 실패");
   if (!buildStoredWebhookContext("시장 브리핑", "깨진 JSON", Date.now(), true).includes("실제 웹훅: 0건")) throw new Error("빈 웹훅 로그 표시 실패");
+  if (!buildStoredWebhookContext("시장 브리핑", briefingWebhooks, Date.parse("2026-09-15T02:00:00.000Z"), true).includes("최근 14일 이내 수신된 신규 신호가 없습니다")) throw new Error("오래된 브리핑 신호 제외 실패");
   const originalWatchlist = state.watchlist;
   const originalAlertRegistry = state.alertRegistry;
   state.watchlist = {

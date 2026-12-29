@@ -122,7 +122,7 @@ function fullBriefingPrompt(facts,topic,context,sourceOnly=false) {
     "종합 시장 브리핑입니다. 토론이 아니며 독자·다른 AI에게 질문하거나 멘션하지 마세요.",
     "기존 구성 유지: 최근 지표 → 관심·보유 대상 상태(익명) → 최신 공시 요약·원문 → 뉴스·거시환경. 각 장에 사실을 연결하는 자연스러운 한국어 해석을 쓰세요. 숫자 나열만 하지 마세요.",
     "JSON만: {facts:[{section:1~4,text:한국어 사실,url:출처 URL 또는 provided-context,quote:실제 원문 20~400자,asOf:자료 기준 ISO날짜}],sections:[최근지표본문,관심종목본문,공시본문,뉴스거시본문],risks:판단이달라질조건,conclusion:독립적인결론}.",
-    (sourceOnly ? "추가 조사는 하지 마세요. facts는 빈 배열로 반환하세요." : "facts는 내부 검증용입니다. 아래 제공 사실을 다시 쓰지 말고 추가 조사 사실만 최대 16개 적으세요.")+" 독자에게는 sections만 게시됩니다. sections는 정확히 네 문자열이며 각 2400자 이하입니다. 위험·결론은 각 900자 이하입니다.",
+    (sourceOnly ? "추가 조사는 하지 마세요. facts는 빈 배열로 반환하세요." : "facts는 내부 검증용입니다. 아래 제공 사실을 다시 쓰지 말고 추가 조사 사실만 최대 16개 적으세요.")+" 독자에게는 sections만 게시됩니다. sections는 정확히 네 문자열이며 각 250~450자(핵심 2~4문장, 본문 상한 700자)로 간결하게 쓰세요. 위험·결론은 각 1~2문장(본문 상한 350자)으로 끝내세요. 모바일 디스코드 1~2메시지 안에 읽히도록 군더더기·반복 설명·장황한 면책 문구를 줄이세요.",
     "각 본문은 핵심 사실 → 그래서 시장·섹터에 어떤 의미인지 → 나의 판단 순으로 자연스럽게 연결하세요. 자료 목록 뒤에 해석을 몰아넣지 마세요. 첫 장은 주요 ETF를 짧게 묶고 금리·달러·유가와 연결하세요. 모든 지표를 빠짐없이 나열할 필요는 없습니다.",
     "관심 종목은 중요한 신호와 무효화 조건을 연결하고, 공시는 무엇이 달라지는지 설명하세요. 뉴스는 영문 제목을 복사하지 말고 인과관계와 반대 근거를 한국어로 풀어 쓰세요. 일정은 마지막 장에서 날짜별로 짧게 묶으세요. 글 끝에는 무엇을 우선 보고 어떤 조건에서 판단을 바꿀지 분명히 쓰세요.",
     "출처는 해당 문장·문단 끝에 [미 재무부](<정확한 URL>) 형식으로 붙이세요. URL은 제공 사실이나 추가 facts의 URL만 사용하며 같은 링크를 매 줄 반복하지 마세요. provided-context는 링크로 쓰지 마세요. 한 개 이상의 공개 출처를 본문에 붙이세요. 기준일·시간은 묶어서 표시하되 다른 시점의 자료를 현재값처럼 섞지 마세요.",
@@ -154,15 +154,16 @@ async function completeFullBriefing(raw,{facts,evidence,context="",topic="",rewr
     const urls=new Set(all.map(f=>f.url).filter(url=>url!=="provided-context"));
     let cited=false;
     const check=(value,max)=>{
-      if(typeof value!=="string"||!value.trim()||value.length>max||/[?？]|<@|브리핑 검증:|BRIEFING_VALIDATION|SECTION_[A-Z_]+/.test(narrativeText(value))) throw briefingError("FULL_PROSE");
+      const prose=narrativeText(value);
+      if(typeof value!=="string"||!value.trim()||prose.length>max||/[?？]|<@|브리핑 검증:|BRIEFING_VALIDATION|SECTION_[A-Z_]+/.test(prose)) throw briefingError("FULL_PROSE");
       for(const url of value.match(/https?:\/\/[^\s<>)]*/g)||[]) {
         if(!urls.has(url))throw briefingError("FULL_SOURCES");
         cited=true;
       }
-      requireNumbers(narrativeText(value),known,"FULL_NUMBERS");return value.trim();
+      requireNumbers(prose,known,"FULL_NUMBERS");return value.trim();
     };
-    const output=FULL_HEADINGS.map((h,i)=>`${i+1}. ${h}\n\n${check(data.sections[i],2400)}`).join("\n\n")
-      +"\n\n"+check(data.risks,900)+"\n\n결론: "+check(data.conclusion,900);
+    const output=FULL_HEADINGS.map((h,i)=>`${i+1}. ${h}\n\n${check(data.sections[i],700)}`).join("\n\n")
+      +"\n\n"+check(data.risks,350)+"\n\n결론: "+check(data.conclusion,350);
     if(urls.size&&!cited)throw briefingError("FULL_SOURCES");
     return output;
   };
