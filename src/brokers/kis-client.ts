@@ -262,9 +262,10 @@ class KisClient {
         // Gateway failures can arrive as HTTP 200 with a normal KIS error body.
         // Match the reported routing message, not every business rejection or an assumed msg_cd.
         const gatewayFailure = result.rt_cd !== "0" && /Gateway\s*라우팅\s*오류/i.test(String(result.msg1 || ""));
-        if (retryTransient && !transientRetried && (transientHttpStatus(response.status) || gatewayFailure)) {
+        const mockDelay = this.environment === "mock" && result.rt_cd !== "0" && result.msg_cd === "90020000";
+        if (retryTransient && !transientRetried && (transientHttpStatus(response.status) || gatewayFailure || mockDelay)) {
           transientRetried = true;
-          await new Promise((resolve) => setTimeout(resolve, response.status === 429 ? this.rateLimitWaitMs : 500));
+          await new Promise((resolve) => setTimeout(resolve, response.status === 429 ? this.rateLimitWaitMs : mockDelay ? 1000 : 500));
           continue;
         }
         if (!response.ok || result.rt_cd !== "0") {

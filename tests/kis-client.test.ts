@@ -371,6 +371,21 @@ async function fakeFetch(url, options) {
     const brokenTokenCacheFile = path.join(tokenDirectory, "broken-token.json");
     fs.writeFileSync(brokenTokenCacheFile, "{broken");
     assert.equal(await new KisClient({ appKey: "broken-app", appSecret: "broken-secret", accountNo: "12345678", fetchImpl: cachedFetch, tokenCacheFile: brokenTokenCacheFile }).accessToken(), "cached-token");
+
+    let mockDelayCalls = 0;
+    const mockDelayClient = new KisClient({
+      appKey: "delay-app", appSecret: "delay-secret", accountNo: "12345678", environment: "mock", requestIntervalMs: 0,
+      fetchImpl: async (url) => {
+        if (url.endsWith("tokenP")) return new Response(JSON.stringify({ access_token: "token", expires_in: 86400 }));
+        mockDelayCalls += 1;
+        return new Response(JSON.stringify(mockDelayCalls === 1
+          ? { rt_cd: "1", msg_cd: "90020000", msg1: "모의투자 서비스가 지연되고 있습니다. 잠시후 재시도 바랍니다." }
+          : { rt_cd: "0", output1: [], output2: [] }));
+      },
+    });
+    const recovered = await mockDelayClient.request("/uapi/overseas-stock/v1/trading/inquire-present-balance", { trId: "VTRP6504R" });
+    assert.equal(recovered.rt_cd, "0");
+    assert.equal(mockDelayCalls, 2);
   } finally {
     fs.rmSync(tokenDirectory, { recursive: true, force: true });
   }
