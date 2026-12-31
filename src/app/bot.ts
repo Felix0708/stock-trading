@@ -77,7 +77,7 @@ const AGY_FALLBACK_MODELS = (process.env.AGY_FALLBACK_MODELS
 const DEFAULT_AI_PROFILE = { model: AGY_MODEL, fallbackModels: AGY_FALLBACK_MODELS };
 const BRIEFING_AI_PROFILE = {
   model: process.env.AGY_BRIEFING_MODEL || AGY_MODEL,
-  fallbackModels: AGY_FALLBACK_MODELS,
+  fallbackModels: [AGY_MODEL, ...AGY_FALLBACK_MODELS],
 };
 const AI_TIMEOUT_MS = Number(process.env.AGY_TIMEOUT_MS || 300_000);
 const AUTO_BRIEFING_ENABLED = process.env.AUTO_BRIEFING_ENABLED === "true";

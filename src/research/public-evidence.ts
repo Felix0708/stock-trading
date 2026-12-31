@@ -26,14 +26,14 @@ async function readPublic(url,{fetchImpl=fetch,signal=undefined as AbortSignal|u
   const bounded=signal?AbortSignal.any([signal,AbortSignal.timeout(12000)]):AbortSignal.timeout(12000);
   for(let redirects=0;redirects<4;redirects++) {
     url=researchUrl(url);
-    const response=await fetchImpl(url,{redirect:"manual",signal:bounded,headers:{"User-Agent":"Mozilla/5.0","Accept":"text/html,application/json,text/plain"}});
+    const response=await fetchImpl(url,{redirect:"manual",signal:bounded,headers:{"User-Agent":"Mozilla/5.0","Accept":"text/html,application/json,text/plain,text/csv"}});
     if([301,302,303,307,308].includes(response.status)) {
       const next=response.headers.get("location");await response.body?.cancel();
       if(!next) throw Error("공개 자료 이동 주소 누락");
       url=new URL(next,url).href;continue;
     }
     if(!response.ok) {await response.body?.cancel();throw Error("공개 자료 HTTP "+response.status);}
-    if(!/text\/(html|plain|xml)|application\/(json|xml|rss\+xml)/.test(response.headers.get("content-type")||"")) {await response.body?.cancel();throw Error("공개 자료 형식 미지원");}
+    if(!/text\/(html|plain|xml|csv)|application\/(json|xml|rss\+xml)/.test(response.headers.get("content-type")||"")) {await response.body?.cancel();throw Error("공개 자료 형식 미지원");}
     const chunks=[];let size=0;
     for await (const chunk of response.body) {size+=chunk.length;if(size>2_000_000) throw Error("공개 자료 크기 초과");chunks.push(Buffer.from(chunk));}
     return {url,text:Buffer.concat(chunks).toString("utf8"),retrievedAt:new Date().toISOString()};

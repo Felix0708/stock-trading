@@ -19,6 +19,7 @@ function agyNativeFailure(line) {
 }
 
 function fallbackModelChain(model, fallbackModels) {
+  if (model === CODEX_FALLBACK_MODEL) return [...new Set([CODEX_FALLBACK_MODEL, ...fallbackModels].filter(Boolean))];
   return [...new Set([model,...fallbackModels].filter(value=>value && value!==CODEX_FALLBACK_MODEL)),CODEX_FALLBACK_MODEL];
 }
 

@@ -8,6 +8,7 @@ const news='<rss><channel><item><title><![CDATA[Markets rally &amp; bonds declin
 const calendar='<th>Year 2026</th><tr><td><div class="release-date">September 30</div><small>8:30 AM</small></td><td>News</td><td>GDP release</td></tr>';
 async function main(){
   assert(treasuryRates(rate,now).text.includes('2년 3.25%, 10년 4.50%'));
+  assert(treasuryRates('Date,"1 Mo","2 Yr","10 Yr"\n09/25/2026,4.00,3.25,4.50\n',now).text.includes('2년 3.25%, 10년 4.50%'));
   assert.throws(()=>treasuryRates(rate,now+10*86400000));
   assert.throws(()=>marketQuote(JSON.stringify({chart:{result:[{meta:{symbol:"OTHER"}}]}}),"TEST","test",now));
   assert.equal(newsItems(news,now).length,1);

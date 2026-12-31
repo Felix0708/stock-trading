@@ -11,8 +11,10 @@ function marketQuote(raw,symbol,label,now,maxAgeDays=4) {
   const asOf=new Date(m.regularMarketTime*1000).toISOString();
   return {text:`시장 · ${label}: ${m.regularMarketPrice} (${asOf}, Yahoo 최종 관측값·지연 가능)`,asOf};
 }
-function treasuryRates(html,now) {
-  const rows=[...html.matchAll(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi)].map(m=>cells(m[0]));
+function treasuryRates(raw,now) {
+  const rows=raw.includes("<tr")
+    ? [...raw.matchAll(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi)].map(m=>cells(m[0]))
+    : String(raw||"").trim().split(/\r?\n/).map(line=>line.split(",").map(cell=>cell.replace(/^"|"$/g,"").trim()));
   const head=rows.find(r=>r.includes("Date")&&r.includes("2 Yr")&&r.includes("10 Yr"));
   if(!head) throw Error("RATE_COLUMNS");
   const records=rows.filter(r=>/^\d{2}\/\d{2}\/\d{4}$/.test(r[0]||""))
@@ -70,7 +72,7 @@ async function collectMarketBriefing(clock,{read=readPublic,now=Date.now()}={}) 
   };
   const dt=new Date(now), year=dt.getUTCFullYear(), month=dt.getUTCMonth(), day=dt.getUTCDate();
   const asian=new Set(["^KS11","^KQ11","^N225"]);
-  const treasuryUrl=y=>`https://home.treasury.gov/resource-center/data-chart-center/interest-rates/TextView?type=daily_treasury_yield_curve&field_tdr_date_value=${y}`;
+  const treasuryUrl=y=>`https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/${y}/all?type=daily_treasury_yield_curve&field_tdr_date_value=${y}&_format=csv`;
   const blsUrl=y=>`https://www.bls.gov/schedule/${y}/home.htm`;
   const tasks=[
     ...[["^GSPC","S&P500 지수"],["^IXIC","나스닥 종합 지수"],["ES=F","S&P500 선물"],["NQ=F","나스닥100 선물"],["^VIX","VIX 지수"],["DX-Y.NYB","달러인덱스"],["CL=F","WTI 원유 선물 USD"],["KRW=X","달러·원 환율 KRW/USD"],
@@ -79,7 +81,7 @@ async function collectMarketBriefing(clock,{read=readPublic,now=Date.now()}={}) 
     {name:"시장 뉴스",url:"https://finance.yahoo.com/rss/headline?s=%5EGSPC,%5EIXIC&region=US&lang=en-US",parse:raw=>newsItems(raw,now)},
     {name:"연준 발표",url:"https://www.federalreserve.gov/feeds/press_all.xml",parse:raw=>newsItems(raw,now).slice(0,2)},
     {name:"BLS 경제 일정",url:blsUrl(year),nextYearUrl:month===11&&day>=25?blsUrl(year+1):null,parse:raw=>calendarFacts(raw,"BLS",now)},
-    {name:"BEA 경제 일정",url:"https://www.bea.gov/news/schedule",parse:raw=>calendarFacts(raw,"BEA",now)},
+    {name:"BEA 경제 일정",url:"https://www.bea.gov/news/schedule/full",parse:raw=>calendarFacts(raw,"BEA",now)},
   ];
   for(let i=0;i<tasks.length;i+=3) await Promise.all(tasks.slice(i,i+3).map(async task=>{
     try {

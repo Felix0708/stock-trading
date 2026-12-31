@@ -24,6 +24,7 @@ assert.equal(parseCodexJsonl(codexAnswer).text,"Sol answer");
 assert.equal(CODEX_FALLBACK_MODEL,"codex");
 for(const bad of ["",'{}',codexAnswer.split("\n")[0],codexAnswer+'\n{"type":"turn.failed","error":{"message":"quota exceeded"}}','{"type":"item.completed","item":{"type":"command_execution","text":"not an answer"}}\n{"type":"turn.completed"}']) assert.equal(parseCodexJsonl(bad).text,"");
 assert.deepEqual(fallbackModelChain("Gemini",["Opus","Gemini",CODEX_FALLBACK_MODEL,"Opus"]),["Gemini","Opus",CODEX_FALLBACK_MODEL]);
+assert.deepEqual(fallbackModelChain(CODEX_FALLBACK_MODEL,["Gemini","Opus",CODEX_FALLBACK_MODEL]),[CODEX_FALLBACK_MODEL,"Gemini","Opus"]);
 assert.deepEqual(codexFallbackArgs(["/tmp/synthetic.png"]),["exec","--config",'model_reasoning_effort="medium"',"--json","--ephemeral","--skip-git-repo-check","--ignore-rules","--ignore-user-config","--disable","shell_tool","--sandbox","read-only","--config",'web_search="live"',"--image","/tmp/synthetic.png","-"]);
 assert.equal(shouldFallbackToNextModel(Error("authentication denied: quota lookup unavailable")),false);
 assert.equal(shouldFallbackToNextModel(Object.assign(Error("timeout"),{code:"AI_PERMISSION_DENIED"})),false);
